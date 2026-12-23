@@ -1,6 +1,7 @@
 .build/
 .swiftpm/
 /build/
+/band/src/common/maneuver/
 *.xcodeproj/
 DerivedData/
 .DS_Store
