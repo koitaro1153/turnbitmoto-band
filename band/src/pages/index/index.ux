@@ -1,0 +1,228 @@
+<template>
+  <div class="screen">
+    <div class="probe" if="{{probeVisible}}">
+      <text class="probe-title">BandProbe</text>
+      <text class="probe-number">{{probeNumber}}</text>
+      <text class="probe-count">受信 {{probeCount}} 件</text>
+      <text class="probe-status" if="{{probeStatus}}">{{probeStatus}}</text>
+      <text class="clock">{{time}}</text>
+    </div>
+    <text class="idle-clock" elif="{{state === 'i'}}">{{time}}</text>
+    <div class="guidance" else>
+      <image class="arrow" if="{{icon}}" src="{{icon}}"></image>
+      <text class="distance">{{headline}}</text>
+      <text class="road" if="{{road}}">{{road}}</text>
+      <text class="remaining" if="{{remaining}}">{{remaining}}</text>
+      <text class="remaining" if="{{eta}}">{{eta}}</text>
+      <text class="clock">{{time}}</text>
+    </div>
+    <text class="brightness" if="{{!probeVisible && state !== 'i' && brightnessStatus}}">{{brightnessStatus}}</text>
+  </div>
+</template>
+
+<script>
+// Based on the connection handler lifecycle in BlueBand Map.
+// Copyright 2026 LordierClaw. SPDX-License-Identifier: Apache-2.0
+// TurnBitMoto adapts the lifecycle for navigation JSON, screen control and sequence ACKs.
+import interconnect from '@system.interconnect'
+import brightness from '@system.brightness'
+const guidance = require('../../common/guidance.js')
+
+export default {
+  private: {
+    state: 'i', time: '', icon: '', headline: '', road: '', remaining: '', eta: '',
+    brightnessStatus: '', probeVisible: false, probeNumber: '—', probeCount: 0, probeStatus: ''
+  },
+
+  onInit() {
+    this.connection = null
+    this.visible = false
+    this.keepScreenOn = false
+    this.probeKeepOn = false
+    this.probeNumber = '—'
+    this.brightnessGeneration = 0
+    this.linkReady = false
+    this.probing = false
+    this.time = guidance.clock(new Date())
+  },
+
+  onReady() {
+    try {
+      const connection = interconnect.instance()
+      this.connection = connection
+      connection.onmessage = event => this.receive(event.data)
+      connection.onopen = () => this.linkReady = true
+      connection.onclose = () => this.clearGuidance()
+      connection.onerror = () => this.clearGuidance()
+      this.probeConnection()
+    } catch (_) {}
+  },
+
+  onShow() {
+    this.visible = true
+    this.time = guidance.clock(new Date())
+    clearInterval(this.clockTimer)
+    this.clockTimer = setInterval(() => this.time = guidance.clock(new Date()), 1000)
+    clearInterval(this.probeTimer)
+    this.probeTimer = setInterval(() => this.probeConnection(), 2000)
+    this.probeConnection()
+    this.updateBrightness()
+  },
+
+  onHide() {
+    this.visible = false
+    clearInterval(this.clockTimer)
+    clearInterval(this.probeTimer)
+    this.updateBrightness()
+  },
+
+  onDestroy() {
+    this.visible = false
+    clearInterval(this.clockTimer)
+    clearInterval(this.probeTimer)
+    this.updateBrightness()
+    const connection = this.connection
+    this.connection = null
+    if (connection) {
+      connection.onopen = connection.onclose = connection.onerror = connection.onmessage = null
+    }
+  },
+
+  probeConnection() {
+    const connection = this.connection
+    if (!connection || this.linkReady || this.probing) return
+    this.probing = true
+    const finish = ready => {
+      this.probing = false
+      if (ready && this.connection === connection) this.linkReady = true
+    }
+    try {
+      connection.getReadyState({
+        success: result => finish(result.status === 1),
+        fail: () => finish(false)
+      })
+    } catch (_) { finish(false) }
+  },
+
+  clearGuidance() {
+    this.linkReady = false
+    this.state = 'i'
+    this.probeVisible = false
+    this.probeNumber = '—'
+    this.probeCount = 0
+    this.probeStatus = ''
+    this.probeKeepOn = false
+    this.updateBrightness()
+  },
+
+  receive(raw) {
+    const frame = guidance.decodeGuidance(raw)
+    if (!frame) {
+      this.receiveProbe(raw)
+      return
+    }
+    this.linkReady = true
+    this.probeVisible = false
+    this.probeKeepOn = false
+    this.state = frame.s
+    this.icon = frame.s === 'r' || frame.s === 'i' ? '' :
+      '/common/' + (frame.s === 'a' ? 'flag' : guidance.arrow(frame.m)) + '.png'
+    this.headline = frame.s === 'a' ? '到着' : frame.s === 'r' ? '再検索中' : guidance.distance(frame.d)
+    this.road = frame.s === 'g' ? frame.r : ''
+    this.remaining = frame.s === 'g' || frame.s === 'r' ?
+      Math.ceil(frame.rt / 60) + '分  ·  ' + guidance.distance(frame.rd) : ''
+    this.eta = this.remaining ? '到着 ' + frame.eta : ''
+    this.updateBrightness()
+
+    this.replyAfterUpdate({ ack: frame.seq })
+  },
+
+  receiveProbe(raw) {
+    let message
+    try { message = JSON.parse(raw) } catch (_) { return }
+    if (!message || message.v !== 1) return
+    const numbered = Number.isInteger(message.probe) && message.probe >= 0 && message.probe <= 4294967295
+    const hasKeep = typeof message.keep === 'boolean'
+    if (numbered === hasKeep) return
+    this.linkReady = true
+    this.probeVisible = true
+    if (numbered) {
+      this.probeNumber = '#' + message.probe
+      this.probeCount++
+      this.updateBrightness()
+      this.replyAfterUpdate({ ack: message.probe, t: Date.now() })
+    } else {
+      this.probeKeepOn = message.keep
+      this.probeStatus = message.keep ? '点灯確認中' : '解除確認中'
+      const connection = this.connection
+      this.updateBrightness(ok => {
+        if (connection && this.connection === connection && this.linkReady) {
+          this.replyAfterUpdate({ keep: message.keep, ok, err: ok ? '' : 'setKeepScreenOn' })
+        }
+      })
+    }
+  },
+
+  replyAfterUpdate(data) {
+    const connection = this.connection
+    this.$nextTick(() => {
+      if (connection && this.connection === connection) {
+        connection.send({ data, success: () => {}, fail: () => {} })
+      }
+    })
+  },
+
+  updateBrightness(reply) {
+    const desired = this.probeVisible ? this.probeKeepOn : this.state === 'g' || this.state === 'r'
+    const keepOn = this.visible && desired
+    if (!reply && keepOn === this.keepScreenOn) return
+    this.keepScreenOn = keepOn
+    const generation = ++this.brightnessGeneration
+    let completed = false
+    const showResult = success => {
+      if (completed) return
+      completed = true
+      const ok = success && (!reply || keepOn === desired)
+      const result = (keepOn ? '点灯' : '解除') + (ok ? ' OK' : ' NG')
+      if (this.brightnessGeneration === generation) {
+        if (reply) {
+          this.probeStatus = result
+          // A failed enable may still have altered the hardware. A later hide
+          // or disconnect will attempt to release it.
+          if (!success && !keepOn) this.keepScreenOn = true
+        } else this.brightnessStatus = result
+      }
+      if (reply) reply(ok)
+    }
+    try {
+      brightness.setKeepScreenOn({
+        keepScreenOn: keepOn,
+        success: () => showResult(true),
+        fail: () => showResult(false)
+      })
+    } catch (_) {
+      showResult(false)
+    }
+  }
+}
+</script>
+
+<style>
+.screen {
+  width: 212px; height: 100%; background-color: #000000;
+  align-items: center; justify-content: center; flex-direction: column;
+}
+.probe { width: 176px; align-items: center; justify-content: center; flex-direction: column; }
+.probe-title { width: 176px; text-align: center; font-size: 25px; color: #95f5d0; }
+.probe-number { width: 176px; margin-top: 16px; text-align: center; font-size: 24px; color: #ffffff; }
+.probe-count { width: 176px; margin-top: 8px; text-align: center; font-size: 19px; color: #c6dbd2; }
+.probe-status { width: 176px; margin-top: 12px; text-align: center; font-size: 18px; color: #f7ce80; }
+.guidance { width: 176px; align-items: center; justify-content: center; flex-direction: column; }
+.arrow { width: 104px; height: 104px; margin-bottom: 8px; }
+.distance { width: 176px; font-size: 39px; text-align: center; color: #ffffff; }
+.road { width: 160px; margin-top: 5px; margin-bottom: 9px; font-size: 20px; lines: 2; text-overflow: ellipsis; text-align: center; color: #ffffff; }
+.remaining { width: 160px; font-size: 17px; lines: 1; text-align: center; color: #c6dbd2; }
+.clock { font-size: 19px; margin-top: 12px; color: #ffffff; }
+.idle-clock { font-size: 39px; color: #ffffff; }
+.brightness { position: absolute; bottom: 25px; right: 32px; font-size: 12px; color: #a1b3ad; }
+</style>

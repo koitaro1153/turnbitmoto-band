@@ -1,0 +1,7 @@
+node_modules/
+dist/
+sign
+*.rpk
+*.pem
+*.key
+.local/

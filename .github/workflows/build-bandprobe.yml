@@ -1,0 +1,66 @@
+name: Test and build BandProbe IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Swift tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: swift-actions/setup-swift@v3
+        with:
+          swift-version: "6.4.4"
+
+      - name: Install SQLite development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+
+      - name: Test library and BandProbe logic
+        run: |
+          swift --version
+          scripts/test-band-probe.sh
+
+  mac:
+    name: Swift tests and unsigned IPA (macOS)
+    runs-on: macos-26
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test with Apple CommonCrypto
+        run: |
+          xcodebuild -version
+          scripts/test-band-probe.sh
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Build unsigned BandProbe IPA
+        run: scripts/package-band-probe-ipa.sh
+
+      - name: Inspect app
+        run: |
+          app=build/BandProbe/Payload/BandProbe.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "dev.turnbitmoto.bandprobe"
+          test ! -e "$app/embedded.mobileprovision"
+          test ! -d "$app/_CodeSignature"
+          file "$app/BandProbe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BandProbe-IPA
+          path: build/BandProbe.ipa
+          if-no-files-found: error
+          retention-days: 30

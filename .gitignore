@@ -1,0 +1,18 @@
+.build/
+.swiftpm/
+/build/
+*.xcodeproj/
+DerivedData/
+.DS_Store
+
+# Local signing material and application packages
+sign/
+*.pem
+*.key
+*.p12
+*.p8
+*.cer
+*.crt
+*.mobileprovision
+*.ipa
+*.rpk

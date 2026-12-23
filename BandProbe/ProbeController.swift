@@ -1,0 +1,518 @@
+import Combine
+import Foundation
+import TurnBitMotoBand
+
+@MainActor
+final class ProbeController: ObservableObject {
+    @Published private(set) var progress = ProbeProgress()
+    @Published private(set) var discovery: BandBluetooth.Discovery?
+    @Published private(set) var rssi: Int?
+    @Published private(set) var connectionNotice: String?
+    @Published private(set) var linkDetail: String?
+    @Published private(set) var ackDelay: TimeInterval?
+    @Published private(set) var statistics = ProbeStatistics()
+    @Published private(set) var keepDetail: String?
+    @Published private(set) var canStopContinuous = false
+    @Published private(set) var stopping = false
+    @Published private(set) var logLines: [String] = []
+    @Published private(set) var logFailed = false
+    @Published var keepLocationAwake = true {
+        didSet { updateLocation() }
+    }
+    @Published var keepScreenOn = true
+
+    private static let packageName = "dev.turnbitmoto.band"
+    private static let rememberedKey = "bandProbePeripheral"
+    private let bluetooth = BandBluetooth(manual: true)
+    private let location = ProbeLocation()
+    private let cipher = CommonCryptoAESBlockCipher()
+    private let clock = ContinuousClock()
+    private let origin = ContinuousClock().now
+    private let log: ProbeLog
+    private var credentials: BandKeychain.Credentials?
+    private var peripheralID: UUID?
+    private var transport: BandTransport?
+    private var keys: SessionKeys?
+    private var identity: ThirdPartyAppIdentity?
+    private var request: ThirdPartyAppIdentity?
+    private var openingApp = false
+    private var deadline: Task<Void, Never>?
+    private var operation: Task<Void, Never>?
+    private var incoming: Task<Void, Never>?
+    private var ticker: Task<Void, Never>?
+    private var writingProbe: UInt32?
+    private var queue = BandSendQueue()
+    private var nextNumber: UInt32 = 65_536
+    private var writingSingle = false
+    private var singleNumber: UInt16?
+    private var singleSentAt: TimeInterval?
+    private var requestedKeep: Bool?
+
+    var logFileName: String? { log.fileName }
+    var now: TimeInterval {
+        let time = origin.duration(to: clock.now).components
+        return Double(time.seconds) + Double(time.attoseconds) / 1e18
+    }
+
+    init() {
+        log = ProbeLog(directory: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first)
+        logFailed = log.fileFailed
+        bluetooth.rememberedID = UserDefaults.standard.string(forKey: Self.rememberedKey).flatMap(UUID.init(uuidString:))
+        bluetooth.onDiscovery = { [weak self] result in self?.found(result) }
+        bluetooth.onRSSI = { [weak self] value in self?.rssi = value }
+        bluetooth.onLink = { [weak self] id, link in self?.connected(id, link: link) }
+        bluetooth.onStatus = { [weak self] status in
+            if case .failed(let reason) = status { self?.bluetoothFailed(reason) }
+        }
+        location.onUnavailable = { [weak self] in self?.record(.locationUnavailable) }
+        checkKey()
+    }
+
+    func canBegin(_ stage: ProbeStage) -> Bool {
+        guard !stopping, progress.canBegin(stage) else { return false }
+        switch stage {
+        case .key, .discovery: return transport == nil
+        case .connection: return discovery != nil && transport == nil
+        case .authentication: return transport != nil && keys == nil
+        case .session: return keys != nil && identity == nil
+        case .single, .continuous, .keep: return identity != nil
+        }
+    }
+
+    func checkKey() {
+        guard let attempt = begin(.key) else { return }
+        do {
+            credentials = try BandKeychain.load()
+            finish(attempt, failure: credentials == nil ? .noKey : nil)
+        } catch {
+            credentials = nil
+            finish(attempt, failure: .keychain)
+        }
+    }
+
+    func reportMiFitnessDevices(_ count: Int) {
+        record(.miFitnessDevices(count))
+    }
+
+    func reportMiFitnessKeyCopied(_ name: String) {
+        record(.miFitnessKeyCopied(name))
+    }
+
+    func reportMiFitnessImport(_ failure: MiFitnessKeyLoader.Failure) {
+        record(.miFitnessFailed(failure))
+    }
+
+    func installKey(deviceName: String? = nil, _ read: () throws -> AuthKey) {
+        guard let attempt = begin(.key) else { return }
+        let key: AuthKey
+        do { key = try read() }
+        catch { finish(attempt, failure: .keyImport); return }
+        do {
+            if credentials?.key != key.bytes {
+                UserDefaults.standard.removeObject(forKey: Self.rememberedKey)
+                bluetooth.rememberedID = nil
+            }
+            let replacement = BandKeychain.Credentials(key: key.bytes, fingerprint: nil)
+            try BandKeychain.save(replacement)
+            closeLink()
+            credentials = replacement
+            finish(attempt)
+            if let deviceName { record(.miFitnessSelected(deviceName)) }
+        } catch {
+            finish(attempt, failure: .keychain)
+        }
+    }
+
+    func find() {
+        guard let attempt = begin(.discovery) else { return }
+        closeLink()
+        discovery = nil
+        rssi = nil
+        linkDetail = nil
+        connectionNotice = nil
+        bluetooth.start()
+        armTimeout(attempt, seconds: 16)
+    }
+
+    func connect() {
+        guard let attempt = begin(.connection) else { return }
+        bluetooth.connectDiscovered()
+        armTimeout(attempt, seconds: 15)
+    }
+
+    func authenticate() {
+        guard let transport, let credentials, let attempt = begin(.authentication) else { return }
+        operation = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let key = try AuthKey(bytes: credentials.key)
+                let authenticator = BandAuthenticator(cipher: cipher)
+                let result = try await authenticator.authenticate(authKey: key, transport: transport)
+                guard progress.running == attempt else { return }
+                keys = result.keys
+                if let peripheralID {
+                    bluetooth.rememberedID = peripheralID
+                    UserDefaults.standard.set(peripheralID.uuidString, forKey: Self.rememberedKey)
+                }
+                finish(attempt)
+                listen(transport, keys: result.keys)
+            } catch {
+                guard progress.running == attempt else { return }
+                let failure: ProbeFailure
+                switch error as? BandAuthenticationError {
+                case .hmacMismatch?, .rejected?: failure = .wrongKey
+                case .timeout?: failure = .noResponse
+                default: failure = .authentication
+                }
+                finish(attempt, failure: failure)
+                closeLink()
+            }
+        }
+    }
+
+    func openBandApp() {
+        guard let attempt = begin(.session) else { return }
+        armTimeout(attempt, seconds: 30)
+        if let request {
+            operation = Task { [weak self] in await self?.accept(request, attempt: attempt) }
+        }
+    }
+
+    func sendGuidance() {
+        guard let identity, let attempt = begin(.single) else { return }
+        ackDelay = nil
+        queue.connected()
+        queue.offer(BandGuidance(state: .guiding, maneuver: 7, distance: 350, road: "試験案内",
+                                 remainingTime: 300, remainingDistance: 2400))
+        let start = now
+        guard let delivery = queue.take(now: start) else {
+            finish(attempt, failure: .send)
+            closeLink()
+            return
+        }
+        singleNumber = delivery.sequence
+        singleSentAt = start
+        writingSingle = true
+        armTimeout(attempt, seconds: 3)
+        operation = Task { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { writingSingle = false } }
+            do {
+                let content = try delivery.guidance.encoded(sequence: delivery.sequence, now: Date())
+                try await sendMessage(content, identity: identity, kind: .guidance, number: UInt32(delivery.sequence))
+            } catch {
+                guard progress.running == attempt else { return }
+                finish(attempt, failure: .send)
+                closeLink()
+            }
+        }
+    }
+
+    func startContinuous() {
+        guard let attempt = begin(.continuous) else { return }
+        statistics = ProbeStatistics()
+        canStopContinuous = true
+        updateLocation()
+        ticker = Task { [weak self] in
+            while let self, progress.running == attempt, !Task.isCancelled {
+                sendProbe(attempt)
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    func stopContinuous() {
+        guard let attempt = progress.running, attempt.stage == .continuous, ticker != nil else { return }
+        ticker?.cancel()
+        ticker = nil
+        canStopContinuous = false
+        updateLocation()
+        if writingProbe == nil, statistics.missing == 0 { finishContinuous(attempt) }
+        else { armTimeout(attempt, seconds: 3) }
+    }
+
+    func sendKeep() {
+        guard let identity, let attempt = begin(.keep) else { return }
+        let keep = keepScreenOn
+        requestedKeep = keep
+        keepDetail = nil
+        armTimeout(attempt, seconds: 5)
+        operation = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let content = try JSONEncoder().encode(KeepMessage(keep: keep))
+                try await sendMessage(content, identity: identity, kind: .keep)
+            } catch {
+                guard progress.running == attempt else { return }
+                finish(attempt, failure: .send)
+                closeLink()
+            }
+        }
+    }
+
+    func disconnect() {
+        guard !stopping else { return }
+        stopping = true
+        if let attempt = progress.running { finish(attempt, failure: .disconnected) }
+        ticker?.cancel()
+        ticker = nil
+        canStopContinuous = false
+        operation?.cancel()
+        updateLocation()
+        let endingIdentity = identity ?? (openingApp ? request : nil)
+        Task { [weak self] in
+            guard let self else { return }
+            if let identity = endingIdentity {
+                try? await sendCommand(ThirdPartyAppCodec.status(identity: identity, connected: false),
+                                       kind: .sessionStatus)
+            }
+            closeLink()
+            progress.reset(from: .discovery)
+            connectionNotice = nil
+            linkDetail = nil
+            ackDelay = nil
+            keepDetail = nil
+            statistics = ProbeStatistics()
+            record(.disconnected)
+            stopping = false
+        }
+    }
+
+    private func begin(_ stage: ProbeStage) -> ProbeProgress.Attempt? {
+        guard canBegin(stage), let attempt = progress.begin(stage, at: now) else { return nil }
+        record(.started(stage))
+        return attempt
+    }
+
+    private func finish(_ attempt: ProbeProgress.Attempt, failure: ProbeFailure? = nil) {
+        guard let elapsed = progress.finish(attempt, at: now, failure: failure) else { return }
+        deadline?.cancel()
+        deadline = nil
+        if attempt.stage == .continuous {
+            if failure != nil, let writingProbe { statistics.failedToSend(writingProbe) }
+            record(.continuous(statistics))
+        }
+        record(.finished(attempt.stage, elapsed: elapsed, failure: failure))
+    }
+
+    private func armTimeout(_ attempt: ProbeProgress.Attempt, seconds: Int) {
+        deadline?.cancel()
+        deadline = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(seconds))
+            guard let self, !Task.isCancelled, progress.running == attempt else { return }
+            if attempt.stage == .continuous {
+                if writingProbe != nil {
+                    finish(attempt, failure: .send)
+                    closeLink()
+                } else { finishContinuous(attempt) }
+            } else {
+                finish(attempt, failure: .noResponse)
+                switch attempt.stage {
+                case .discovery, .connection, .keep: closeLink()
+                case .session where openingApp: closeLink()
+                case .single:
+                    if writingSingle { closeLink() }
+                    else if !queue.expire(now: now) { queue.disconnected() }
+                default: break
+                }
+            }
+        }
+    }
+
+    private func found(_ result: BandBluetooth.Discovery) {
+        guard let attempt = progress.running, attempt.stage == .discovery else { return }
+        discovery = result
+        rssi = result.rssi
+        finish(attempt)
+    }
+
+    private func connected(_ id: UUID, link: BandGATTLink) {
+        guard let attempt = progress.running, attempt.stage == .connection else { return }
+        peripheralID = id
+        transport = BandTransport(link: link)
+        let write = link.writesWithResponse ? "応答あり" : "応答なし"
+        linkDetail = "005E 購読済み / 005F \(write) / ATT MTU 推定 \(link.attMTUEstimate) / 書き込み上限 \(link.maximumWriteLength) B"
+        finish(attempt)
+    }
+
+    private func bluetoothFailed(_ reason: String) {
+        guard !stopping else { return }
+        connectionNotice = reason
+        if let attempt = progress.running { finish(attempt, failure: .bluetooth(reason)) }
+        closeLink()
+        record(.disconnected)
+    }
+
+    private func closeLink() {
+        operation?.cancel()
+        incoming?.cancel()
+        ticker?.cancel()
+        operation = nil
+        incoming = nil
+        ticker = nil
+        canStopContinuous = false
+        writingProbe = nil
+        writingSingle = false
+        openingApp = false
+        updateLocation()
+        queue.disconnected()
+        if let transport { Task { await transport.close() } }
+        transport = nil
+        keys = nil
+        identity = nil
+        request = nil
+        requestedKeep = nil
+        peripheralID = nil
+        discovery = nil
+        bluetooth.stop()
+    }
+
+    private func listen(_ transport: BandTransport, keys: SessionKeys) {
+        incoming = Task { [weak self] in
+            do {
+                for try await message in await transport.incoming() {
+                    guard let self, !Task.isCancelled, self.transport === transport else { return }
+                    try await consume(message, keys: keys)
+                }
+            } catch {
+                // The stream and decoder can fail with raw protocol details. Report only the stage.
+            }
+            guard let self, !Task.isCancelled, self.transport === transport, !stopping else { return }
+            bluetoothFailed("バンドとの通信が終了しました")
+        }
+    }
+
+    private func consume(_ message: BandTransportMessage, keys: SessionKeys) async throws {
+        guard !stopping, message.channel == 1, message.opcode == 2 else { return }
+        let plain = try SessionCrypto.cryptCTR(message.body, key: keys.decryptKey, cipher: cipher)
+        guard let command = try? BandCommand.decode(plain),
+              let packet = try? ThirdPartyAppCodec.decode(command) else { return }
+        switch packet {
+        case .statusRequest(let incoming):
+            guard incoming.packageName == Self.packageName else { return }
+            record(.command(.receive, .sessionRequest, bytes: plain.count))
+            if identity == incoming {
+                try await sendCommand(ThirdPartyAppCodec.status(identity: incoming, connected: true), kind: .sessionStatus)
+            } else if identity == nil {
+                request = incoming
+                if let attempt = progress.running, attempt.stage == .session {
+                    await accept(incoming, attempt: attempt)
+                }
+            }
+        case .wearMessage(let origin, let content):
+            guard origin == identity, let reply = try? JSONDecoder().decode(Reply.self, from: content) else { return }
+            handle(reply, bytes: plain.count)
+        }
+    }
+
+    private func accept(_ request: ThirdPartyAppIdentity, attempt: ProbeProgress.Attempt) async {
+        guard !openingApp, progress.running == attempt, var credentials else { return }
+        openingApp = true
+        defer { openingApp = false }
+        do {
+            if let fingerprint = credentials.fingerprint {
+                guard SessionCrypto.constantTimeEqual(fingerprint, request.fingerprint) else {
+                    try await sendCommand(ThirdPartyAppCodec.status(identity: request, connected: false), kind: .sessionStatus)
+                    finish(attempt, failure: .fingerprint)
+                    closeLink()
+                    return
+                }
+            } else {
+                credentials.fingerprint = request.fingerprint
+                do { try BandKeychain.save(credentials) }
+                catch { finish(attempt, failure: .keychain); closeLink(); return }
+                self.credentials = credentials
+            }
+            try await sendCommand(ThirdPartyAppCodec.status(identity: request, connected: true), kind: .sessionStatus)
+            guard progress.running == attempt else { return }
+            identity = request
+            finish(attempt)
+        } catch {
+            guard progress.running == attempt else { return }
+            finish(attempt, failure: .send)
+            closeLink()
+        }
+    }
+
+    private func sendProbe(_ attempt: ProbeProgress.Attempt) {
+        guard let identity, writingProbe == nil else { return }
+        let number = nextNumber
+        nextNumber = number == UInt32.max ? 65_536 : number + 1
+        writingProbe = number
+        statistics.send(number, at: now)
+        operation = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let content = try JSONEncoder().encode(ProbeMessage(probe: number))
+                try await sendMessage(content, identity: identity, kind: .probe, number: number)
+                guard progress.running == attempt else { return }
+                writingProbe = nil
+                if ticker == nil, statistics.missing == 0 { finishContinuous(attempt) }
+            } catch {
+                guard progress.running == attempt else { return }
+                finish(attempt, failure: .send)
+                closeLink()
+            }
+        }
+    }
+
+    private func handle(_ reply: Reply, bytes: Int) {
+        if let ack = reply.ack {
+            let receivedAt = now
+            guard let attempt = progress.running else { return }
+            if attempt.stage == .single, let singleNumber, let singleSentAt,
+               ack == UInt32(singleNumber), queue.acknowledge(singleNumber, now: receivedAt) {
+                record(.command(.receive, .acknowledgement, bytes: bytes, number: ack))
+                ackDelay = receivedAt - singleSentAt
+                finish(attempt)
+            } else if attempt.stage == .continuous, reply.t != nil,
+                      statistics.acknowledge(ack, at: receivedAt) {
+                record(.command(.receive, .acknowledgement, bytes: bytes, number: ack))
+                if ticker == nil, writingProbe == nil, statistics.missing == 0 { finishContinuous(attempt) }
+            }
+        } else if let keep = reply.keep, let ok = reply.ok {
+            record(.command(.receive, .keepResult, bytes: bytes))
+            guard let attempt = progress.running, attempt.stage == .keep, keep == requestedKeep else { return }
+            let action = keep ? "点灯" : "解除"
+            let reason = reply.err == "setKeepScreenOn" ? " / API エラー" : ""
+            keepDetail = ok ? "\(action) OK" : "\(action) NG\(reason)"
+            finish(attempt, failure: ok ? nil : .keepRejected)
+        }
+    }
+
+    private func finishContinuous(_ attempt: ProbeProgress.Attempt) {
+        finish(attempt, failure: statistics.acknowledged == 0 ? .noResponse : nil)
+    }
+
+    private func updateLocation() { location.setRunning(keepLocationAwake && canStopContinuous) }
+
+    private func sendMessage(_ content: Data, identity: ThirdPartyAppIdentity,
+                             kind: ProbeLog.Command, number: UInt32? = nil) async throws {
+        try await sendCommand(ThirdPartyAppCodec.phoneMessage(identity: identity, content: content),
+                              kind: kind, number: number)
+    }
+
+    private func sendCommand(_ command: BandCommand, kind: ProbeLog.Command, number: UInt32? = nil) async throws {
+        guard let keys, let transport else { throw ProbeFailure.disconnected }
+        let plain = command.encode()
+        let body = try SessionCrypto.cryptCTR(plain, key: keys.encryptKey, cipher: cipher)
+        record(.command(.transmit, kind, bytes: plain.count, number: number))
+        try await transport.send(channel: 1, opcode: 2, body: body)
+    }
+
+    private func record(_ event: ProbeLog.Event) {
+        log.append(event)
+        logLines = log.lines
+        logFailed = log.fileFailed
+    }
+
+    private struct ProbeMessage: Encodable { let v = 1; let probe: UInt32 }
+    private struct KeepMessage: Encodable { let v = 1; let keep: Bool }
+    private struct Reply: Decodable {
+        let ack: UInt32?
+        let t: UInt64?
+        let keep: Bool?
+        let ok: Bool?
+        let err: String?
+    }
+}
