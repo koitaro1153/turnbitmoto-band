@@ -7,7 +7,8 @@
       <text class="probe-status" if="{{probeStatus}}">{{probeStatus}}</text>
       <text class="clock">{{time}}</text>
     </div>
-    <div class="landscape {{reverse ? 'rotate-left' : 'rotate-right'}}" else>
+    <div class="clip" else>
+    <div class="landscape {{reverse ? 'rotate-left' : 'rotate-right'}}">
       <text class="idle-clock" if="{{state === 'i'}}">{{time}}</text>
       <div class="guidance" else>
         <text class="guidance-clock">{{time}}</text>
@@ -34,6 +35,7 @@
         </div>
       </div>
     </div>
+  </div>
   </div>
 </template>
 
@@ -304,7 +306,7 @@ export default {
 
 <style>
 .screen {
-  width: 212px; height: 100%; background-color: #000000;
+  width: 212px; height: 520px; overflow: hidden; background-color: #000000;
   align-items: center; justify-content: center; flex-direction: column;
 }
 .probe { width: 176px; align-items: center; justify-content: center; flex-direction: column; }
@@ -313,6 +315,9 @@ export default {
 .probe-count { width: 176px; margin-top: 8px; text-align: center; font-size: 19px; color: #c6dbd2; }
 .probe-status { width: 176px; margin-top: 12px; text-align: center; font-size: 18px; color: #f7ce80; }
 .clock { font-size: 19px; margin-top: 12px; color: #ffffff; }
+/* Band 10: 回した 520x212 の箱が縦の画面からはみ出すと、ページ全体が流れて真っ黒になり、
+   戻る操作も効かなくなる（実機で確認）。画面の大きさに固定して、はみ出しを切る。 */
+.clip { position: absolute; left: 0px; top: 0px; width: 212px; height: 520px; overflow: hidden; }
 .landscape {
   position: absolute; width: 520px; height: 212px;
 }
