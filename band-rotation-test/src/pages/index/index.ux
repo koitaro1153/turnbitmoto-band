@@ -1,0 +1,227 @@
+<template>
+  <stack class="screen">
+    <div class="stage">
+      <div class="welcome" if="{{mode === 0}}">
+        <text class="title">回転テスト</text>
+        <text class="intro">方式 0: 回さない</text>
+        <text class="help">タップで次の方式</text>
+        <text class="help">長押しで終了</text>
+      </div>
+
+      <div class="frame rotate-center" if="{{mode === 1}}">
+        <text for="{{sceneLabels}}" tid="id" class="label {{ $item.kind }}"
+              style="{{ $item.style }}">{{ $item.text }}</text>
+      </div>
+      <div class="frame rotate-origin" if="{{mode === 2}}">
+        <text for="{{sceneLabels}}" tid="id" class="label {{ $item.kind }}"
+              style="{{ $item.style }}">{{ $item.text }}</text>
+      </div>
+
+      <canvas id="sample" class="canvas" if="{{mode === 3}}"></canvas>
+      <div class="canvas-message" if="{{mode === 3 && canvasError}}">
+        <text class="help">{{canvasError}}</text>
+      </div>
+
+      <div class="portrait" if="{{mode === 4}}">
+        <text for="{{itemLabels}}" tid="id" class="label rotate-item {{ $item.kind }}"
+              style="{{ $item.style }}">{{ $item.text }}</text>
+      </div>
+
+      <image class="bitmap" if="{{mode === 5}}" src="/common/sideways.png"
+             oncomplete="bitmapLoaded" onerror="bitmapFailed"></image>
+
+      <div class="frame rotate-position" if="{{mode === 6}}">
+        <text for="{{sceneLabels}}" tid="id" class="label {{ $item.kind }}"
+              style="{{ $item.style }}">{{ $item.text }}</text>
+      </div>
+    </div>
+
+    <div class="footer"><text class="caption">{{caption}}</text></div>
+    <!-- The last stack child owns gestures independently of every renderer. -->
+    <div class="input" onclick="nextMode" onlongpress="exitApp"
+         ontouchstart="startPress" ontouchend="finishPress"></div>
+  </stack>
+</template>
+
+<script>
+const names = [
+  '回さない', 'CSS 中心', 'CSS 左上＋移動', 'Canvas',
+  '要素ごと', '事前回転 PNG', 'CSS 左上＋left'
+]
+const labelSpecs = [
+  { id: 'arrow', kind: 'arrow', text: '←', x: 112, y: 106, w: 112, h: 82 },
+  { id: 'distance', kind: 'distance', text: '50 m', x: 260, y: 106, w: 166, h: 76 },
+  { id: 'arrival', kind: 'metric', text: '20:42', x: 416, y: 86, w: 106, h: 44 },
+  { id: 'remaining', kind: 'metric', text: '39min', x: 416, y: 126, w: 106, h: 44 },
+  { id: 'tl', kind: 'corner tl', text: '● 左上', x: 67, y: 30, w: 76, h: 28 },
+  { id: 'tr', kind: 'corner tr', text: '右上 ●', x: 453, y: 30, w: 76, h: 28 },
+  { id: 'bl', kind: 'corner bl', text: '● 左下', x: 67, y: 182, w: 76, h: 28 },
+  { id: 'br', kind: 'corner br', text: '右下 ●', x: 453, y: 182, w: 76, h: 28 }
+]
+function positionLabels(rotateIndividually) {
+  return labelSpecs.map(label => {
+    // Map the label's top-left corner as (x, y) -> (212 - y, x).
+    const left = rotateIndividually ? 212 - (label.y - label.h / 2) : label.x - label.w / 2
+    const top = rotateIndividually ? label.x - label.w / 2 : label.y - label.h / 2
+    return {
+      id: label.id,
+      kind: label.kind,
+      text: label.text,
+      style: 'left:' + left + 'px;top:' + top +
+        'px;width:' + label.w + 'px;height:' + label.h + 'px'
+    }
+  })
+}
+
+export default {
+  private: {
+    mode: 0,
+    caption: '方式 0: 回さない',
+    sceneLabels: positionLabels(false),
+    itemLabels: positionLabels(true),
+    canvasError: '',
+    exiting: false
+  },
+
+  onReady() {
+    this.logResult('ready; verify display visually')
+  },
+
+  nextMode() {
+    if (this.exiting) return
+    const mode = (this.mode + 1) % names.length
+    this.mode = mode
+    this.caption = '方式 ' + mode + ': ' + names[mode]
+    this.canvasError = ''
+    this.logResult('selected')
+    if (mode === 3) {
+      // Wait for the conditional component to mount before looking it up.
+      this.$nextTick(() => this.drawCanvas())
+    } else if (mode !== 5) {
+      this.logResult('layout requested; verify display visually')
+    }
+  },
+
+  startPress() {
+    this.pressStartedAt = Date.now()
+  },
+
+  finishPress() {
+    const held = this.pressStartedAt && Date.now() - this.pressStartedAt >= 700
+    this.pressStartedAt = 0
+    if (held) this.exitApp()
+  },
+
+  exitApp() {
+    if (this.exiting) return
+    this.exiting = true
+    this.logResult('exit requested')
+    this.$app.exit()
+  },
+
+  logResult(result) {
+    console.info('[rotation-test] mode ' + this.mode + ' (' + names[this.mode] + '): ' + result)
+  },
+
+  bitmapLoaded() {
+    if (this.mode === 5) this.logResult('image loaded; verify display visually')
+  },
+
+  bitmapFailed() {
+    if (this.mode === 5) this.logResult('image load failed')
+  },
+
+  drawCanvas() {
+    if (!this.$valid || this.mode !== 3 || this.exiting) return
+    try {
+      const canvas = this.$element('sample')
+      if (!canvas || typeof canvas.getContext !== 'function') {
+        throw new Error('canvas.getContext is unavailable')
+      }
+      const ctx = canvas.getContext('2d')
+      if (!ctx || typeof ctx.rotate !== 'function' || typeof ctx.fillText !== 'function') {
+        throw new Error('2D rotate/fillText is unavailable')
+      }
+
+      ctx.save()
+      try {
+        ctx.clearRect(0, 0, 212, 520)
+        ctx.translate(212, 0)
+        ctx.rotate(Math.PI / 2)
+        ctx.fillStyle = '#122032'
+        ctx.fillRect(0, 0, 520, 212)
+        ctx.strokeStyle = '#8ff1cc'
+        ctx.lineWidth = 7
+        ctx.beginPath()
+        ctx.moveTo(148, 106)
+        ctx.lineTo(76, 106)
+        ctx.lineTo(101, 81)
+        ctx.moveTo(76, 106)
+        ctx.lineTo(101, 131)
+        ctx.stroke()
+
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        for (const label of labelSpecs.slice(1)) {
+          const color = { tl: '#8ff1cc', tr: '#f8cd77', bl: '#9ecaff', br: '#ff9fae' }[label.id]
+          ctx.fillStyle = color || '#ffffff'
+          const size = label.kind === 'distance' ? 60 : color ? 18 : 30
+          ctx.font = size + 'px sans-serif'
+          ctx.fillText(label.text, label.x, label.y)
+        }
+      } finally {
+        ctx.restore()
+      }
+      this.logResult('canvas draw completed; verify display visually')
+    } catch (error) {
+      this.canvasError = 'Canvas 描画不可'
+      this.logResult('canvas failed: ' + error.message)
+    }
+  }
+}
+</script>
+
+<style>
+.stage { width: 212px; height: 100%; }
+.screen { width: 212px; height: 100%; background-color: #122032; }
+.welcome {
+  width: 212px; height: 100%; flex-direction: column;
+  justify-content: center; align-items: center;
+}
+.title, .intro, .help { width: 212px; text-align: center; color: #ffffff; }
+.title { color: #8ff1cc; font-size: 31px; margin-bottom: 18px; }
+.intro { font-size: 23px; margin-bottom: 28px; }
+.help { font-size: 17px; margin-bottom: 4px; }
+
+.frame { position: absolute; width: 520px; height: 212px; }
+.rotate-center {
+  left: -154px; top: 154px; transform-origin: 260px 106px; transform: rotate(90deg);
+}
+.rotate-origin {
+  left: 0px; top: 0px; transform-origin: 0px 0px;
+  transform: translateX(212px) rotate(90deg);
+}
+.rotate-position {
+  left: 212px; top: 0px; transform-origin: 0px 0px; transform: rotate(90deg);
+}
+.portrait, .canvas, .bitmap { position: absolute; left: 0px; top: 0px; width: 212px; height: 520px; }
+.label { position: absolute; text-align: center; color: #ffffff; }
+.rotate-item { transform-origin: 0px 0px; transform: rotate(90deg); }
+.arrow { font-size: 70px; color: #8ff1cc; }
+.distance { font-size: 60px; font-weight: bold; }
+.metric { font-size: 30px; }
+.corner { font-size: 18px; }
+.tl { color: #8ff1cc; }
+.tr { color: #f8cd77; }
+.bl { color: #9ecaff; }
+.br { color: #ff9fae; }
+.canvas-message { width: 212px; height: 100%; align-items: center; justify-content: center; }
+
+.footer {
+  position: absolute; bottom: 11px; left: 27px; width: 158px; height: 27px;
+  border-radius: 10px; background-color: #08111e;
+  align-items: center; justify-content: center;
+}
+.caption { width: 158px; text-align: center; color: #ffffff; font-size: 14px; }
+.input { position: absolute; left: 0px; top: 0px; width: 212px; height: 100%; }
+</style>

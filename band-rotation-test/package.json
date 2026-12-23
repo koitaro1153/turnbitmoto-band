@@ -1,0 +1,16 @@
+{
+  "name": "turnbitmoto-band-rotation-test",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "aiot build",
+    "emulator": "aiot start"
+  },
+  "devDependencies": {
+    "@aiot-toolkit/jsc": "1.0.3",
+    "aiot-toolkit": "2.0.5"
+  }
+}
