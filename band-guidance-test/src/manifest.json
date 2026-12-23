@@ -1,0 +1,20 @@
+{
+  "package": "dev.turnbitmoto.guidetest",
+  "name": "案内テスト",
+  "versionName": "0.1.0",
+  "versionCode": 1,
+  "minAPILevel": 1,
+  "minPlatformVersion": 1000,
+  "icon": "/common/icon.png",
+  "deviceTypeList": ["watch"],
+  "features": [
+    { "name": "system.interconnect" },
+    { "name": "system.brightness" },
+    { "name": "system.storage" }
+  ],
+  "config": { "logLevel": "info", "designWidth": 212 },
+  "router": {
+    "entry": "pages/index",
+    "pages": { "pages/index": { "component": "index" } }
+  }
+}

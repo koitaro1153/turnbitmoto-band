@@ -2,6 +2,7 @@
 .swiftpm/
 /build/
 /band/src/common/maneuver/
+/band-guidance-test/src/common/maneuver/
 *.xcodeproj/
 DerivedData/
 .DS_Store

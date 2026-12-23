@@ -1,0 +1,17 @@
+{
+  "name": "turnbitmoto-band-guidance-test",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "aiot build",
+    "emulator": "aiot start",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "@aiot-toolkit/jsc": "1.0.3",
+    "aiot-toolkit": "2.0.5"
+  }
+}

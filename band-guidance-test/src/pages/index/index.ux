@@ -1,0 +1,412 @@
+<template>
+  <stack class="screen">
+    <div class="scene">
+      <div class="welcome" if="{{stage === 0}}">
+        <text class="title">案内テスト</text>
+        <text class="help">タップで次の段へ</text>
+        <text class="help">長押しで終了</text>
+        <text class="step" for="{{steps}}">{{$idx + 1}} {{$item}}</text>
+      </div>
+      <div class="landscape {{reverse ? 'rotate-left' : 'rotate-right'}}" if="{{stage > 0}}">
+        <text class="idle-clock" if="{{state === 'i'}}">{{time}}</text>
+        <div class="guidance" else>
+          <text class="guidance-clock">{{time}}</text>
+          <image class="arrow {{nextIcon ? 'arrow-raised' : ''}}" if="{{icon}}" src="{{icon}}" onerror="imageFailed"></image>
+          <image class="next-arrow" if="{{nextIcon}}" src="{{nextIcon}}" onerror="imageFailed"></image>
+          <text class="next-distance" if="{{nextIcon}}">{{nextDistance}}</text>
+          <div class="distance" if="{{state === 'g'}}">
+            <text class="distance-value" style="font-size: {{distanceSize}}px">{{headline}}</text>
+            <text class="distance-unit">{{unit}}</text>
+          </div>
+          <text class="announcement" else>{{headline}}</text>
+          <div class="road-window" if="{{road}}">
+            <div class="road-track" style="left: {{-roadOffset}}px">
+              <text id="road-label" class="road">{{road}}</text>
+              <text class="road" if="{{roadScroll}}" style="left: {{roadRepeat}}px">{{road}}</text>
+            </div>
+          </div>
+          <div class="divider" if="{{eta}}"></div>
+          <text class="eta" if="{{eta}}">{{eta}}</text>
+          <text class="remaining-time" if="{{eta}}">{{remainingTime}}</text>
+          <text class="remaining-distance" if="{{eta}}">{{remainingDistance}}</text>
+          <div class="progress" if="{{showProgress}}">
+            <div class="progress-fill" if="{{progressWidth > 0}}" style="width: {{progressWidth}}px"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <text class="badge">段 {{stage}}</text>
+    <div class="footer">
+      <text class="result">{{result}}</text>
+      <text class="detail" if="{{resultDetail}}">{{resultDetail}}</text>
+    </div>
+    <div class="input" onclick="advance" onlongpress="exitApp"
+         ontouchstart="startPress" ontouchend="finishPress"></div>
+  </stack>
+</template>
+
+<script>
+const guidance = require('../../common/guidance.js')
+const steps = ['横向き画面', 'storage', '変換した矢印', '流れる道の名前', 'interconnect',
+  '点灯を維持', '点灯を解除']
+const sample = {
+  s: 'g', m: 6, d: 350, r: '中央公園東口広場文化会館前通り',
+  rt: 540, rd: 4200, eta: '12:46', nm: 7, nd: 500, p: 350
+}
+
+function errorText(error, code) {
+  const message = error && (error.message || String(error))
+  return [message, code].filter(value => value !== undefined && value !== null && value !== '').join(' / ') || '詳細なし'
+}
+
+export default {
+  private: {
+    steps, stage: 0, result: '段 0: 起動 OK', resultDetail: '', reverse: false,
+    state: 'g', time: '12:30', icon: '', headline: '', unit: '', distanceSize: 78,
+    nextIcon: '', nextDistance: '', road: '', roadScroll: false, roadOffset: 0, roadRepeat: 0,
+    remainingTime: '', remainingDistance: '', eta: '', showProgress: false, progressWidth: 0
+  },
+
+  onInit() {
+    this.frame = sample
+    this.connection = null
+    this.roadGeneration = 0
+    this.screenGeneration = 0
+    this.run = 0
+    this.report(0, 'OK')
+  },
+
+  onShow() {
+    this.visible = true
+    if (this.stage >= 4) this.startRoad()
+  },
+
+  onHide() {
+    this.visible = false
+    this.stopRoad()
+    this.releaseScreen()
+  },
+
+  onDestroy() {
+    this.destroyed = true
+    this.onHide()
+    this.detachConnection()
+  },
+
+  detachConnection() {
+    const connection = this.connection
+    this.connection = null
+    if (connection) {
+      try {
+        connection.onmessage = connection.onopen = connection.onclose = connection.onerror = null
+      } catch (error) { this.report(5, 'エラー（' + errorText(error) + '）') }
+    }
+  },
+
+  report(stage, status, detail = '') {
+    const result = '段 ' + stage + ': ' + (steps[stage - 1] || '起動') + ' ' + status
+    console.info('[guidetest] ' + result + (detail ? '（' + detail + '）' : ''))
+    if (!this.destroyed && this.stage === stage) {
+      this.result = result
+      this.resultDetail = detail
+    }
+  },
+
+  fail(stage, error, code) {
+    this.report(stage, 'エラー', errorText(error, code))
+  },
+
+  advance() {
+    if (this.exiting || this.destroyed) return
+    if (this.stage === steps.length) {
+      this.stopRoad()
+      this.releaseScreen()
+      this.detachConnection()
+      this.useConverted = false
+      this.reverse = false
+      this.time = '12:30'
+      this.run++
+      this.stage = 0
+      this.report(0, 'OK')
+      return
+    }
+    const stage = ++this.stage
+    this.report(stage, '実行中')
+    try {
+      switch (stage) {
+        case 1:
+          this.draw(sample)
+          this.report(1, 'OK')
+          break
+        case 2: this.readAndWriteOrientation(); break
+        case 3:
+          this.useConverted = guidance.loadConvertedIcons()
+          this.draw(this.frame)
+          this.report(3, this.useConverted ? 'OK' : 'なし')
+          break
+        case 4: this.startRoad(); break
+        case 5: this.openConnection(); break
+        case 6: this.setScreen(true, stage); break
+        case 7: this.setScreen(false, stage); break
+      }
+    } catch (error) { this.fail(stage, error) }
+  },
+
+  startPress() {
+    this.pressStartedAt = Date.now()
+  },
+
+  finishPress() {
+    const held = this.pressStartedAt && Date.now() - this.pressStartedAt >= 700
+    this.pressStartedAt = 0
+    if (held) this.exitApp()
+  },
+
+  exitApp() {
+    if (this.exiting || this.destroyed) return
+    this.exiting = true
+    this.releaseScreen()
+    console.info('[guidetest] 段 ' + this.stage + ': 終了要求')
+    try { this.$app.exit() } catch (error) {
+      this.exiting = false
+      this.fail(this.stage, error)
+    }
+  },
+
+  readAndWriteOrientation() {
+    const run = this.run
+    let done = false
+    const finish = (ok, error, code) => {
+      if (done) return
+      done = true
+      clearTimeout(timeout)
+      if (this.run !== run) return
+      if (ok) this.report(2, 'OK（' + (this.reverse ? '左' : '右') + '）')
+      else this.fail(2, error, code)
+    }
+    const timeout = setTimeout(() => finish(false, '応答なし'), 3000)
+    try {
+      const storage = require('@system.storage')
+      if (!storage) throw new Error('storage 未対応')
+      storage.get({
+        key: 'orientation', default: 'right',
+        fail: (error, code) => finish(false, error, code),
+        success: value => {
+          if (done || this.run !== run || this.exiting || this.destroyed) return
+          this.reverse = value === 'left'
+          try {
+            storage.set({
+              key: 'orientation', value: this.reverse ? 'left' : 'right',
+              success: () => finish(true),
+              fail: (error, code) => finish(false, error, code)
+            })
+          } catch (error) { finish(false, error) }
+        }
+      })
+    } catch (error) { finish(false, error) }
+  },
+
+  draw(frame) {
+    const road = frame.s === 'g' ? frame.r : ''
+    const roadChanged = this.road !== road || this.state !== frame.s
+    const next = guidance.nextTurn(frame, this.useConverted === true)
+    const { value, unit } = guidance.distanceParts(frame.d)
+    const hasSummary = frame.s === 'g' || frame.s === 'r'
+    this.frame = frame
+    this.state = frame.s
+    this.icon = frame.s === 'g' ? guidance.icon(frame.m, false, this.useConverted === true) :
+      frame.s === 'a' ? '/common/flag.png' : ''
+    this.headline = frame.s === 'a' ? '到着' : frame.s === 'r' ? '再検索中' : value
+    this.unit = unit
+    this.distanceSize = guidance.distanceFontSize(value, unit)
+    this.nextIcon = next ? next.icon : ''
+    this.nextDistance = next ? next.distance : ''
+    this.road = road
+    this.remainingTime = hasSummary ? guidance.remainingTime(frame.rt) : ''
+    this.remainingDistance = hasSummary ? guidance.distance(frame.rd).replace('.0km', 'km') : ''
+    this.eta = hasSummary ? frame.eta : ''
+    this.showProgress = guidance.integer(frame.p, 1000) && frame.s !== 'i'
+    this.progressWidth = this.showProgress ? Math.floor(frame.p * 280 / 1000) : 0
+    if (roadChanged && this.stage >= 4) this.startRoad()
+  },
+
+  imageFailed(event) {
+    this.fail(this.useConverted ? 3 : 1, event && event.message || '矢印 PNG の読み込み')
+  },
+
+  stopRoad() {
+    clearInterval(this.roadTimer)
+    this.roadGeneration++
+    this.roadOffset = 0
+    this.roadScroll = false
+  },
+
+  startRoad() {
+    this.stopRoad()
+    if (!this.visible || !this.road || this.state !== 'g') return
+    const generation = this.roadGeneration
+    const fail = (error, code) => {
+      if (this.roadGeneration === generation) this.fail(4, error, code)
+    }
+    this.$nextTick(() => {
+      if (this.roadGeneration !== generation) return
+      try {
+        const label = this.$element('road-label')
+        if (!label) throw new Error('道の名前が見つからない')
+        label.getBoundingClientRect({
+          success: rect => {
+            if (this.roadGeneration !== generation) return
+            if (!(rect.width > 0)) return fail('道の名前の幅を取得できない')
+            if (rect.width <= guidance.ROAD_WIDTH) return this.report(4, 'OK（短い道名）')
+            this.roadRepeat = rect.width + 60
+            this.roadScroll = true
+            const start = Date.now()
+            this.roadTimer = setInterval(() => {
+              this.roadOffset = guidance.marqueeOffset(Date.now() - start, rect.width)
+            }, 50)
+            this.report(4, 'OK')
+          },
+          fail
+        })
+      } catch (error) { fail(error) }
+    })
+  },
+
+  openConnection() {
+    const interconnect = require('@system.interconnect')
+    if (!interconnect) throw new Error('interconnect 未対応')
+    const connection = interconnect.instance()
+    this.connection = connection
+    connection.onopen = () => this.report(5, 'OK（接続）')
+    connection.onclose = () => this.report(5, 'OK（接続待ち）')
+    connection.onerror = (error, code) => this.fail(5, error, code)
+    connection.onmessage = event => {
+      try {
+        const frame = guidance.decodeGuidance(event.data)
+        if (!frame) return
+        this.time = guidance.clock(new Date())
+        this.draw(frame)
+        this.$nextTick(() => {
+          if (this.exiting || this.connection !== connection) return
+          try {
+            connection.send({
+              data: { ack: frame.seq },
+              success: () => this.report(5, 'OK（受信・ack）'),
+              fail: (error, code) => this.fail(5, error, code)
+            })
+          } catch (error) { this.fail(5, error) }
+        })
+      } catch (error) { this.fail(5, error) }
+    }
+    this.report(5, 'OK（接続待ち）')
+    connection.getReadyState({
+      success: result => {
+        if (result.status === 1) this.report(5, 'OK（接続）')
+      },
+      fail: (error, code) => this.fail(5, error, code)
+    })
+  },
+
+  setScreen(keepScreenOn, stage) {
+    const run = this.run
+    const generation = ++this.screenGeneration
+    if (keepScreenOn) this.screenMayBeOn = true
+    let done = false
+    const finish = (ok, error, code) => {
+      if (done) return
+      done = true
+      clearTimeout(timeout)
+      if (generation === this.screenGeneration && ok && !keepScreenOn) this.screenMayBeOn = false
+      if (stage === undefined) {
+        console.info('[guidetest] 終了時の点灯解除 ' + (ok ? 'OK' : errorText(error, code)))
+      } else if (this.run === run) {
+        if (ok) this.report(stage, 'OK')
+        else this.fail(stage, error, code)
+      }
+    }
+    const timeout = setTimeout(() => finish(false, '応答なし'), 3000)
+    try {
+      const brightness = require('@system.brightness')
+      if (!brightness) throw new Error('brightness 未対応')
+      brightness.setKeepScreenOn({
+        keepScreenOn, success: () => finish(true),
+        fail: (error, code) => finish(false, error, code)
+      })
+    } catch (error) { finish(false, error) }
+  },
+
+  releaseScreen() {
+    if (this.screenMayBeOn) this.setScreen(false)
+  }
+}
+</script>
+
+<style>
+.screen, .scene { width: 212px; height: 100%; }
+.screen { background-color: #000000; }
+.welcome { width: 212px; height: 100%; align-items: center; justify-content: center; flex-direction: column; }
+.title, .help, .step { color: #ebf0f5; }
+.title, .help { width: 212px; text-align: center; }
+.title { font-size: 30px; margin-bottom: 12px; color: #95f5d0; }
+.help { font-size: 17px; margin-bottom: 4px; }
+.step { width: 174px; font-size: 16px; margin-top: 8px; }
+.badge {
+  position: absolute; top: 11px; left: 24px; width: 50px; height: 24px;
+  border-radius: 8px; background-color: #08111e; color: #95f5d0; text-align: center; font-size: 14px;
+}
+.footer {
+  position: absolute; bottom: 4px; left: 16px; width: 180px; height: 34px;
+  flex-direction: column;
+  border-radius: 10px; background-color: #08111e; align-items: center; justify-content: center;
+}
+.result, .detail { width: 170px; text-align: center; color: #ffffff; font-size: 14px; lines: 1; }
+.detail { font-size: 12px; }
+.input { position: absolute; top: 0px; left: 0px; width: 212px; height: 100%; }
+.landscape {
+  position: absolute; width: 520px; height: 212px;
+}
+/* Anchor the logical top-left corner at the corresponding edge of the portrait screen. */
+.rotate-right { left: 212px; top: 0px; transform: rotate(90deg); transform-origin: 0px 0px; }
+.rotate-left { left: 0px; top: 520px; transform: rotate(-90deg); transform-origin: 0px 0px; }
+.guidance { width: 520px; height: 212px; }
+.guidance-clock, .idle-clock {
+  position: absolute; left: 0px; width: 520px; text-align: center; color: #ebf0f5; font-weight: bold;
+}
+.guidance-clock { top: 7px; height: 48px; font-size: 34px; }
+.idle-clock { top: 65px; height: 82px; font-size: 64px; }
+.arrow { position: absolute; left: 58px; top: 52px; width: 108px; height: 108px; }
+.arrow-raised { top: 22px; }
+.next-arrow { position: absolute; left: 52px; top: 133px; width: 42px; height: 42px; }
+.next-distance {
+  position: absolute; left: 96px; top: 134px; width: 100px; height: 42px;
+  font-size: 30px; font-weight: bold; color: #ebf0f5; lines: 1;
+}
+.distance {
+  position: absolute; left: 196px; top: 55px; width: 194px; height: 96px;
+  flex-direction: row; align-items: flex-end;
+}
+.distance-value { color: #78beff; font-weight: bold; lines: 1; }
+.distance-unit { margin-left: 6px; margin-bottom: 11px; color: #78beff; font-weight: bold; font-size: 40px; lines: 1; }
+.announcement {
+  position: absolute; left: 196px; top: 56px; width: 190px; height: 76px;
+  color: #78beff; font-weight: bold; font-size: 42px;
+}
+.road-window { position: absolute; left: 200px; top: 139px; width: 186px; height: 40px; overflow: hidden; }
+.road-track { position: absolute; left: 0px; top: 0px; width: 2560px; height: 40px; }
+.road {
+  position: absolute; top: 0px; left: 0px;
+  height: 40px; color: #ebf0f5; font-weight: bold; font-size: 28px; lines: 1;
+}
+.divider {
+  position: absolute; left: 392px; top: 50px; width: 2px; height: 119px; background-color: #32465a;
+}
+.eta, .remaining-time, .remaining-distance { position: absolute; left: 404px; width: 102px; lines: 1; }
+.eta { top: 58px; height: 42px; color: #78beff; font-size: 30px; font-weight: bold; }
+.remaining-time { top: 99px; height: 36px; color: #39ff14; font-size: 26px; font-weight: bold; }
+.remaining-distance { top: 135px; height: 34px; color: #ebf0f5; font-size: 24px; }
+.progress {
+  position: absolute; left: 120px; top: 196px; width: 280px; height: 5px;
+  background-color: #283c50; border-radius: 2px;
+}
+.progress-fill { height: 5px; background-color: #39ff14; border-radius: 2px; }
+</style>

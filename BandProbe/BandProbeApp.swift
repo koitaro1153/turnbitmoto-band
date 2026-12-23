@@ -108,7 +108,12 @@ private struct ProbeView: View {
         case .discovery: button(stage, action: probe.find)
         case .connection: button(stage, action: probe.connect)
         case .authentication: button(stage, action: probe.authenticate)
-        case .session: button(stage, action: probe.openBandApp)
+        case .session:
+            Picker("接続先", selection: Binding(get: { probe.targetApp }, set: { probe.selectApp($0) })) {
+                ForEach(ProbeApp.allCases) { app in Text(app.name).tag(app) }
+            }
+            .disabled(!probe.canSelectApp)
+            button(stage, action: probe.openBandApp)
         case .single: button(stage, action: probe.sendGuidance)
         case .continuous:
             if probe.progress.running?.stage == .continuous {
@@ -158,7 +163,11 @@ private struct ProbeView: View {
             case .connection:
                 if let detail = probe.linkDetail { Text(detail) }
             case .session:
-                if probe.progress.running?.stage == .session { Text("バンドで TurnBitMoto を開いてください") }
+                if probe.progress.running?.stage == .session {
+                    Text(probe.targetApp == .guidanceTest
+                         ? "バンドで案内テストを開き、段 5 まで進めてください"
+                         : "バンドで TurnBitMoto を開いてください")
+                }
             case .single:
                 if let delay = probe.ackDelay { Text("ack まで \(milliseconds(delay))") }
             case .continuous:

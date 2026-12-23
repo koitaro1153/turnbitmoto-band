@@ -1,5 +1,18 @@
 import Foundation
 
+enum ProbeApp: String, CaseIterable, Identifiable {
+    case turnBitMoto = "dev.turnbitmoto.band"
+    case guidanceTest = "dev.turnbitmoto.guidetest"
+
+    var id: String { rawValue }
+    var name: String {
+        switch self {
+        case .turnBitMoto: return "TurnBitMoto"
+        case .guidanceTest: return "案内テスト"
+        }
+    }
+}
+
 enum ProbeStage: Int, CaseIterable, Identifiable {
     case key, discovery, connection, authentication, session, single, continuous, keep, guidanceSamples
 

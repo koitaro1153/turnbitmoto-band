@@ -6,6 +6,8 @@ public enum BandKeychain {
     public struct Credentials: Codable {
         public let key: Data
         public var fingerprint: Data?
+        // The original field remains the pin for dev.turnbitmoto.band.
+        public var appFingerprints: [String: Data]?
 
         public init(key: Data, fingerprint: Data?) {
             self.key = key

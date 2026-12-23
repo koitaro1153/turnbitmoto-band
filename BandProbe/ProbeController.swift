@@ -26,7 +26,7 @@ final class ProbeController: ObservableObject {
     }
     @Published var keepScreenOn = true
 
-    private static let packageName = "dev.turnbitmoto.band"
+    @Published private(set) var targetApp: ProbeApp = .turnBitMoto
     private static let rememberedKey = "bandProbePeripheral"
     private let bluetooth = BandBluetooth(manual: true)
     private let location = ProbeLocation()
@@ -39,7 +39,7 @@ final class ProbeController: ObservableObject {
     private var transport: BandTransport?
     private var keys: SessionKeys?
     private var identity: ThirdPartyAppIdentity?
-    private var request: ThirdPartyAppIdentity?
+    private var requests: [ProbeApp: ThirdPartyAppIdentity] = [:]
     private var openingApp = false
     private var deadline: Task<Void, Never>?
     private var operation: Task<Void, Never>?
@@ -180,10 +180,17 @@ final class ProbeController: ObservableObject {
         }
     }
 
+    var canSelectApp: Bool { !stopping && progress.running == nil && identity == nil }
+
+    func selectApp(_ app: ProbeApp) {
+        guard canSelectApp else { return }
+        targetApp = app
+    }
+
     func openBandApp() {
         guard let attempt = begin(.session) else { return }
         armTimeout(attempt, seconds: 30)
-        if let request {
+        if let request = requests[targetApp] {
             operation = Task { [weak self] in await self?.accept(request, attempt: attempt) }
         }
     }
@@ -280,6 +287,8 @@ final class ProbeController: ObservableObject {
         sampleStatistics = ProbeStatistics()
         sampleAckDelay = nil
         sampleScreenStatus = nil
+        // The diagnostic app gates brightness behind local stages 6 and 7.
+        let sendPlaybackKeep = playback && targetApp == .turnBitMoto
         samplePlaybackActive = playback
         sampleStopRequested = false
         canStopSamples = playback
@@ -293,7 +302,7 @@ final class ProbeController: ObservableObject {
             guard let self else { return }
             var events = stream.makeAsyncIterator()
             var failure: ProbeFailure?
-            if playback {
+            if sendPlaybackKeep {
                 failure = await requestSampleKeep(true, identity: identity, events: &events)
             }
             if failure != .send, progress.running == attempt {
@@ -302,7 +311,7 @@ final class ProbeController: ObservableObject {
             }
             guard progress.running == attempt else { return }
             canStopSamples = false
-            if playback {
+            if sendPlaybackKeep {
                 let releaseFailure = await requestSampleKeep(false, identity: identity, events: &events)
                 if failure != .send { failure = releaseFailure ?? failure }
             }
@@ -420,7 +429,7 @@ final class ProbeController: ObservableObject {
     func disconnect() {
         guard !stopping else { return }
         stopping = true
-        let releaseSampleScreen = samplePlaybackActive
+        let releaseSampleScreen = samplePlaybackActive && targetApp == .turnBitMoto
         if let attempt = progress.running { finish(attempt, failure: .disconnected) }
         ticker?.cancel()
         ticker = nil
@@ -428,7 +437,7 @@ final class ProbeController: ObservableObject {
         operation?.cancel()
         resetSampleRun()
         updateLocation()
-        let endingIdentity = identity ?? (openingApp ? request : nil)
+        let endingIdentity = identity ?? (openingApp ? requests[targetApp] : nil)
         Task { [weak self] in
             guard let self else { return }
             if let identity = endingIdentity {
@@ -535,7 +544,7 @@ final class ProbeController: ObservableObject {
         transport = nil
         keys = nil
         identity = nil
-        request = nil
+        requests.removeAll()
         requestedKeep = nil
         peripheralID = nil
         discovery = nil
@@ -564,13 +573,13 @@ final class ProbeController: ObservableObject {
               let packet = try? ThirdPartyAppCodec.decode(command) else { return }
         switch packet {
         case .statusRequest(let incoming):
-            guard incoming.packageName == Self.packageName else { return }
+            guard let app = ProbeApp(rawValue: incoming.packageName) else { return }
             record(.command(.receive, .sessionRequest, bytes: plain.count))
             if identity == incoming {
                 try await sendCommand(ThirdPartyAppCodec.status(identity: incoming, connected: true), kind: .sessionStatus)
-            } else if identity == nil {
-                request = incoming
-                if let attempt = progress.running, attempt.stage == .session {
+            } else if identity == nil, !openingApp {
+                requests[app] = incoming
+                if app == targetApp, let attempt = progress.running, attempt.stage == .session {
                     await accept(incoming, attempt: attempt)
                 }
             }
@@ -581,11 +590,14 @@ final class ProbeController: ObservableObject {
     }
 
     private func accept(_ request: ThirdPartyAppIdentity, attempt: ProbeProgress.Attempt) async {
-        guard !openingApp, progress.running == attempt, var credentials else { return }
+        let app = targetApp
+        guard !openingApp, progress.running == attempt, request.packageName == app.rawValue,
+              var credentials else { return }
         openingApp = true
         defer { openingApp = false }
         do {
-            if let fingerprint = credentials.fingerprint {
+            let pinned = app == .turnBitMoto ? credentials.fingerprint : credentials.appFingerprints?[app.rawValue]
+            if let fingerprint = pinned {
                 guard SessionCrypto.constantTimeEqual(fingerprint, request.fingerprint) else {
                     try await sendCommand(ThirdPartyAppCodec.status(identity: request, connected: false), kind: .sessionStatus)
                     finish(attempt, failure: .fingerprint)
@@ -593,7 +605,13 @@ final class ProbeController: ObservableObject {
                     return
                 }
             } else {
-                credentials.fingerprint = request.fingerprint
+                if app == .turnBitMoto {
+                    credentials.fingerprint = request.fingerprint
+                } else {
+                    var pins = credentials.appFingerprints ?? [:]
+                    pins[app.rawValue] = request.fingerprint
+                    credentials.appFingerprints = pins
+                }
                 do { try BandKeychain.save(credentials) }
                 catch { finish(attempt, failure: .keychain); closeLink(); return }
                 self.credentials = credentials
