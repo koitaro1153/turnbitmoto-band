@@ -1,7 +1,7 @@
 import Foundation
 
 enum ProbeStage: Int, CaseIterable, Identifiable {
-    case key, discovery, connection, authentication, session, single, continuous, keep
+    case key, discovery, connection, authentication, session, single, continuous, keep, guidanceSamples
 
     var id: Int { rawValue }
     var title: String {
@@ -14,6 +14,7 @@ enum ProbeStage: Int, CaseIterable, Identifiable {
         case .single: return "1 回送る"
         case .continuous: return "送り続ける"
         case .keep: return "画面の点灯"
+        case .guidanceSamples: return "案内の見本"
         }
     }
 }
@@ -84,12 +85,19 @@ struct ProbeProgress {
     subscript(_ stage: ProbeStage) -> Result { results[stage.rawValue] }
 
     func canBegin(_ stage: ProbeStage) -> Bool {
-        running == nil && ProbeStage.allCases.prefix(stage.rawValue).allSatisfy { self[$0].passed }
+        guard running == nil else { return false }
+        if stage == .guidanceSamples { return self[.session].passed }
+        return ProbeStage.allCases.prefix(stage.rawValue).allSatisfy { self[$0].passed }
     }
 
     mutating func begin(_ stage: ProbeStage, at now: TimeInterval) -> Attempt? {
         guard canBegin(stage) else { return nil }
-        reset(from: stage)
+        if stage.rawValue <= ProbeStage.session.rawValue {
+            reset(from: stage)
+        } else if stage != .guidanceSamples {
+            // The samples depend on the session and can run independently of stages 5–7.
+            for index in stage.rawValue..<ProbeStage.guidanceSamples.rawValue { results[index] = .waiting }
+        }
         nextAttempt += 1
         let attempt = Attempt(stage: stage, number: nextAttempt, started: now)
         running = attempt

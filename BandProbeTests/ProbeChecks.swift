@@ -6,8 +6,8 @@ final class ProbeChecks: XCTestCase {
     func testProgress() {
         var progress = ProbeProgress()
         let peer = MockPeer()
-        for stage in ProbeStage.allCases {
-            if let next = ProbeStage(rawValue: stage.rawValue + 1) {
+        for stage in ProbeStage.allCases where stage != .guidanceSamples {
+            if let next = ProbeStage(rawValue: stage.rawValue + 1), next != .guidanceSamples {
                 precondition(progress.begin(next, at: 0) == nil)
             }
             let first = progress.begin(stage, at: 1)!
@@ -17,7 +17,7 @@ final class ProbeChecks: XCTestCase {
                 progress.finish(first, at: 3, failure: reason)
                 precondition(progress[stage] == .failure(reason, 2))
                 precondition(!reason.message.isEmpty)
-                if let next = ProbeStage(rawValue: stage.rawValue + 1) {
+                if let next = ProbeStage(rawValue: stage.rawValue + 1), next != .guidanceSamples {
                     precondition(!progress.canBegin(next))
                 }
             } else {
@@ -34,6 +34,34 @@ final class ProbeChecks: XCTestCase {
         precondition(progress.canBegin(.discovery))
         precondition(!progress.canBegin(.connection))
         precondition(progress[.key].passed)
+    }
+
+    func testSamplesOnlyRequireSession() {
+        var progress = ProbeProgress()
+        XCTAssertFalse(progress.canBegin(.guidanceSamples))
+        for stage in ProbeStage.allCases.prefix(5) {
+            let attempt = progress.begin(stage, at: 0)!
+            XCTAssertFalse(progress.canBegin(.guidanceSamples))
+            progress.finish(attempt, at: 1)
+        }
+
+        for stage in [ProbeStage.single, .continuous, .keep] {
+            XCTAssertEqual(progress[stage], .waiting)
+        }
+        let sample = progress.begin(.guidanceSamples, at: 1)!
+        XCTAssertFalse(progress.canBegin(.single))
+        progress.finish(sample, at: 2, failure: .noResponse)
+        XCTAssertTrue(progress.canBegin(.guidanceSamples))
+        let retry = progress.begin(.guidanceSamples, at: 2)!
+        progress.finish(retry, at: 3)
+        let single = progress.begin(.single, at: 3)!
+        progress.finish(single, at: 4, failure: .noResponse)
+        XCTAssertTrue(progress[.guidanceSamples].passed)
+        XCTAssertTrue(progress.canBegin(.guidanceSamples))
+
+        progress.reset(from: .discovery)
+        XCTAssertEqual(progress[.guidanceSamples], .waiting)
+        XCTAssertFalse(progress.canBegin(.guidanceSamples))
     }
 
     func testStatistics() {
@@ -74,10 +102,15 @@ final class ProbeChecks: XCTestCase {
         log.append(.miFitnessSelected("Test Band"), date: date)
         log.append(.miFitnessKeyCopied("Test Band"), date: date)
         log.append(.miFitnessFailed(.unreadable), date: date)
+        let sample = GuidanceSample.examples[0]
+        log.append(.sample(sample, sequence: 4, result: .sent), date: date)
+        log.append(.sample(sample, sequence: 4, result: .acknowledged(0.125)), date: date)
         let file = try String(contentsOf: directory.appendingPathComponent(log.fileName!), encoding: .utf8)
         precondition(file == log.lines.joined(separator: "\n") + "\n")
         precondition(file.contains("1970-01-01T00:00:00.000Z stage=2 bluetooth ms=250"))
         precondition(file.contains("TX 20/8 probe bytes=40 number=65536"))
+        XCTAssertTrue(file.contains("stage=8 sample=right m=7 number=4 sent"))
+        XCTAssertTrue(file.contains("stage=8 sample=right m=7 number=4 ack ms=125"))
         precondition(!file.contains(simulatedDiagnostic))
         precondition(file.contains("mi-fitness devices=2"))
         precondition(file.contains("mi-fitness selected=Test Band"))
@@ -87,7 +120,7 @@ final class ProbeChecks: XCTestCase {
         for _ in 1...200 { log.append(.disconnected, date: date) }
         precondition(log.lines.count == 200)
         let complete = try String(contentsOf: directory.appendingPathComponent(log.fileName!), encoding: .utf8)
-        precondition(complete.split(separator: "\n").count == 208)
+        precondition(complete.split(separator: "\n").count == 210)
         let unavailable = ProbeLog(directory: nil)
         unavailable.append(.disconnected, date: date)
         precondition(unavailable.fileFailed && unavailable.lines.count == 1)
@@ -101,7 +134,7 @@ private struct MockPeer {
         case .discovery: return .bluetooth("模擬のバンドなし")
         case .connection: return .disconnected
         case .authentication: return .wrongKey
-        case .session, .single, .continuous: return .noResponse
+        case .session, .single, .continuous, .guidanceSamples: return .noResponse
         case .keep: return .keepRejected
         }
     }
