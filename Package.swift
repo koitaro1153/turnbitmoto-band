@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "TurnBitMotoBand",
-    platforms: [.iOS(.v17), .macOS(.v13)],
+    platforms: [.iOS(.v16), .macOS(.v13)],
     products: [
         .library(name: "TurnBitMotoBand", targets: ["TurnBitMotoBand"])
     ],
