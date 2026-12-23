@@ -1,6 +1,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { decodeGuidance, arrow, distance, clock } = require('../src/common/guidance')
+const { decodeGuidance, arrow, distance, distanceParts, distanceFontSize, clock, remainingTime,
+  nextTurn, marqueeOffset } = require('../src/common/guidance')
 
 test('accepts each v1 state and preserves zero distances and sequence', () => {
   for (const s of ['g', 'r', 'a', 'i']) {
@@ -18,6 +19,34 @@ test('formats distances and the band clock', () => {
   assert.equal(distance(999), '999m')
   assert.equal(distance(1200), '1.2km')
   assert.equal(clock(new Date(2026, 11, 21, 0, 5)), '00:05')
+  assert.deepEqual(distanceParts(1200), { value: '1.2', unit: 'km' })
+  assert.equal(distanceFontSize('350', 'm'), 78)
+  assert.equal(distanceFontSize('1.2', 'km'), 78)
+  assert.ok(distanceFontSize('120.9', 'km') < 78)
+})
+
+test('formats remaining time and preserves the optional v1 fields', () => {
+  assert.equal(remainingTime(39 * 60), '39min')
+  assert.equal(remainingTime(59 * 60 + 59), '59min')
+  assert.equal(remainingTime(60 * 60), '1h00m')
+  assert.equal(remainingTime(95 * 60), '1h35m')
+  const frame = { v: 1, seq: 1, s: 'g', m: 6, d: 50, r: '', rt: 0, rd: 50, eta: '00:00' }
+  assert.equal(nextTurn(frame), null)
+  assert.equal(nextTurn({ ...frame, nm: 0 }), null)
+  assert.equal(nextTurn({ ...frame, nm: 7, nd: -1 }), null)
+  const optional = { ...frame, nm: 0, nd: 0, p: 0 }
+  assert.deepEqual(decodeGuidance(JSON.stringify(optional)), optional)
+  assert.equal(nextTurn(optional).distance, '0m')
+  assert.equal(nextTurn({ ...optional, s: 'r' }), null)
+})
+
+test('scrolls overflowing text after one second and leaves a 60px gap', () => {
+  assert.equal(marqueeOffset(3000, 186), 0)
+  assert.equal(marqueeOffset(999, 240), 0)
+  assert.equal(marqueeOffset(2000, 240), 60)
+  assert.equal(marqueeOffset(5000, 240), 240)
+  assert.equal(marqueeOffset(5999, 240), 299)
+  assert.equal(marqueeOffset(6000, 240), 0)
 })
 
 test('Google turns choose an existing asset for every byte', () => {

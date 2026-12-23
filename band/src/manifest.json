@@ -9,7 +9,8 @@
   "deviceTypeList": ["watch"],
   "features": [
     { "name": "system.interconnect" },
-    { "name": "system.brightness" }
+    { "name": "system.brightness" },
+    { "name": "system.storage" }
   ],
   "config": { "logLevel": "off", "designWidth": 212 },
   "router": {
