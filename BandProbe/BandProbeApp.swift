@@ -30,6 +30,12 @@ private struct ProbeView: View {
                         controls(stage)
                         status(stage)
                         details(stage)
+                        if stage == .guidanceSamples {
+                            ForEach(GuidanceSample.examples) { sample in
+                                Button(sample.title) { probe.sendSample(sample) }
+                                    .disabled(!probe.canBegin(stage))
+                            }
+                        }
                     }
                 }
                 Section {
@@ -114,6 +120,13 @@ private struct ProbeView: View {
         case .keep:
             Toggle("点灯を要求", isOn: $probe.keepScreenOn).disabled(!probe.canBegin(stage))
             Button("点灯・解除を送る", action: probe.sendKeep).disabled(!probe.canBegin(stage))
+        case .guidanceSamples:
+            if probe.canStopSamples {
+                Button("停止", action: probe.stopSamples)
+            } else {
+                Button("走ったつもりで流す（再生）", action: probe.playSamples)
+                    .disabled(!probe.canBegin(stage))
+            }
         }
     }
 
@@ -160,10 +173,36 @@ private struct ProbeView: View {
                 }
             case .keep:
                 if let detail = probe.keepDetail { Text(detail) }
+            case .guidanceSamples:
+                if let sample = probe.currentSample {
+                    let frame = sample.guidance
+                    Text("\(guidanceState(frame.state)) · \(sample.title)（m=\(frame.maneuver)）")
+                    Text("距離 \(frame.distance) m · 道の名前 \(frame.road.isEmpty ? "なし" : frame.road)")
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        let stats = probe.sampleStatistics
+                        let age = stats.secondsSinceLastAcknowledgement(at: probe.now)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("送信 \(stats.sent) / ack \(stats.acknowledged)")
+                            Text("最後の ack から \(age.map(duration) ?? "—")")
+                            Text("ack まで \(milliseconds(probe.sampleAckDelay))")
+                        }
+                        .monospacedDigit()
+                    }
+                }
+                if let screenStatus = probe.sampleScreenStatus { Text(screenStatus) }
             case .key, .authentication: EmptyView()
             }
         }
         .font(.footnote)
+    }
+
+    private func guidanceState(_ state: BandGuidance.State) -> String {
+        switch state {
+        case .guiding: return "案内中"
+        case .rerouting: return "再検索中"
+        case .arrived: return "到着"
+        case .idle: return "案内なし"
+        }
     }
 
     private func duration(_ seconds: TimeInterval) -> String { String(format: "%.1f 秒", seconds) }

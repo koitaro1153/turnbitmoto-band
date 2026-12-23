@@ -12,6 +12,11 @@ final class ProbeController: ObservableObject {
     @Published private(set) var ackDelay: TimeInterval?
     @Published private(set) var statistics = ProbeStatistics()
     @Published private(set) var keepDetail: String?
+    @Published private(set) var currentSample: GuidanceSample?
+    @Published private(set) var sampleStatistics = ProbeStatistics()
+    @Published private(set) var sampleAckDelay: TimeInterval?
+    @Published private(set) var sampleScreenStatus: String?
+    @Published private(set) var canStopSamples = false
     @Published private(set) var canStopContinuous = false
     @Published private(set) var stopping = false
     @Published private(set) var logLines: [String] = []
@@ -47,6 +52,11 @@ final class ProbeController: ObservableObject {
     private var singleNumber: UInt16?
     private var singleSentAt: TimeInterval?
     private var requestedKeep: Bool?
+    private var samplePlaybackActive = false
+    private var sampleStopRequested = false
+    private var sampleSignal: AsyncStream<Void>.Continuation?
+    private var sampleKeepReply: Bool?
+    private var samplePending: (sample: GuidanceSample, sequence: UInt16, sentAt: TimeInterval)?
 
     var logFileName: String? { log.fileName }
     var now: TimeInterval {
@@ -75,7 +85,7 @@ final class ProbeController: ObservableObject {
         case .connection: return discovery != nil && transport == nil
         case .authentication: return transport != nil && keys == nil
         case .session: return keys != nil && identity == nil
-        case .single, .continuous, .keep: return identity != nil
+        case .single, .continuous, .keep, .guidanceSamples: return identity != nil
         }
     }
 
@@ -240,8 +250,7 @@ final class ProbeController: ObservableObject {
         operation = Task { [weak self] in
             guard let self else { return }
             do {
-                let content = try JSONEncoder().encode(KeepMessage(keep: keep))
-                try await sendMessage(content, identity: identity, kind: .keep)
+                try await sendKeepMessage(keep, identity: identity)
             } catch {
                 guard progress.running == attempt else { return }
                 finish(attempt, failure: .send)
@@ -250,19 +259,180 @@ final class ProbeController: ObservableObject {
         }
     }
 
+    func sendSample(_ sample: GuidanceSample) {
+        startSamples([sample], playback: false)
+    }
+
+    func playSamples() {
+        startSamples(GuidanceSample.drive, playback: true)
+    }
+
+    func stopSamples() {
+        guard canStopSamples else { return }
+        sampleStopRequested = true
+        canStopSamples = false
+        sampleSignal?.yield(())
+    }
+
+    private func startSamples(_ frames: [GuidanceSample], playback: Bool) {
+        guard let identity, let attempt = begin(.guidanceSamples) else { return }
+        currentSample = nil
+        sampleStatistics = ProbeStatistics()
+        sampleAckDelay = nil
+        sampleScreenStatus = nil
+        samplePlaybackActive = playback
+        sampleStopRequested = false
+        canStopSamples = playback
+        queue.connected()
+        requestedKeep = nil
+        updateLocation()
+
+        let (stream, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        sampleSignal = signal
+        operation = Task { [weak self] in
+            guard let self else { return }
+            var events = stream.makeAsyncIterator()
+            var failure: ProbeFailure?
+            if playback {
+                failure = await requestSampleKeep(true, identity: identity, events: &events)
+            }
+            if failure != .send, progress.running == attempt {
+                let guidanceFailure = await streamSamples(frames, identity: identity, events: &events)
+                failure = guidanceFailure ?? failure
+            }
+            guard progress.running == attempt else { return }
+            canStopSamples = false
+            if playback {
+                let releaseFailure = await requestSampleKeep(false, identity: identity, events: &events)
+                if failure != .send { failure = releaseFailure ?? failure }
+            }
+            guard progress.running == attempt else { return }
+            resetSampleRun()
+            updateLocation()
+            queue.disconnected()
+            finish(attempt, failure: failure)
+            if failure == .send { closeLink() }
+        }
+    }
+
+    private func streamSamples(_ frames: [GuidanceSample], identity: ThirdPartyAppIdentity,
+                               events: inout AsyncStream<Void>.Iterator) async -> ProbeFailure? {
+        let start = now
+        let last = frames.count - 1
+        var index = -1
+        var arrivalVisibleUntil: TimeInterval?
+        while !Task.isCancelled, !sampleStopRequested {
+            let time = now
+            if queue.expire(now: time), let pending = samplePending {
+                record(.sample(pending.sample, sequence: pending.sequence, result: .timeout))
+                samplePending = nil
+            }
+            let next = min(last, Int(time - start))
+            if index != next {
+                index = next
+                queue.offer(frames[index].guidance)
+            }
+            if let delivery = queue.take(now: time) {
+                let sample = frames[index]
+                let number = UInt32(delivery.sequence)
+                currentSample = sample
+                sampleStatistics.send(number, at: time)
+                samplePending = (sample, delivery.sequence, time)
+                record(.sample(sample, sequence: delivery.sequence, result: .sent))
+                do {
+                    let content = try delivery.guidance.encoded(sequence: delivery.sequence, now: Date())
+                    try await sendMessage(content, identity: identity, kind: .guidance, number: number)
+                } catch {
+                    if !Task.isCancelled { sampleStatistics.failedToSend(number) }
+                    return .send
+                }
+                if index == last && samplePlaybackActive {
+                    // The band switches to its probe screen on keep:false.
+                    arrivalVisibleUntil = now + 3
+                }
+                continue
+            }
+            var wake = queue.nextWake() ?? .infinity
+            if index < last {
+                wake = min(wake, start + Double(index + 1))
+            } else if let arrivalVisibleUntil, time < arrivalVisibleUntil {
+                wake = min(wake, arrivalVisibleUntil)
+            }
+            if !wake.isFinite {
+                return sampleStatistics.missing == 0 ? nil : .noResponse
+            }
+            await waitForSampleEvent(until: wake, events: &events)
+        }
+        return nil
+    }
+
+    private func requestSampleKeep(_ keep: Bool, identity: ThirdPartyAppIdentity,
+                                   events: inout AsyncStream<Void>.Iterator) async -> ProbeFailure? {
+        requestedKeep = keep
+        sampleKeepReply = nil
+        let action = keep ? "点灯" : "解除"
+        sampleScreenStatus = "\(action)確認中"
+        let failure: ProbeFailure?
+        do {
+            try await sendKeepMessage(keep, identity: identity)
+            let limit = now + 5
+            while sampleKeepReply == nil, now < limit, !Task.isCancelled, !(keep && sampleStopRequested) {
+                await waitForSampleEvent(until: limit, events: &events)
+            }
+            switch sampleKeepReply {
+            case true?: failure = nil
+            case false?: failure = .keepRejected
+            case nil: failure = keep && sampleStopRequested ? nil : .noResponse
+            }
+        } catch {
+            failure = .send
+        }
+        guard !Task.isCancelled else { return .disconnected }
+        requestedKeep = nil
+        if sampleKeepReply != nil || failure != nil {
+            sampleScreenStatus = failure.map { "\(action) · \($0.message)" } ?? "\(action) OK"
+            record(.sampleKeep(keep, failure: failure))
+        }
+        return failure
+    }
+
+    private func waitForSampleEvent(until time: TimeInterval, events: inout AsyncStream<Void>.Iterator) async {
+        guard let signal = sampleSignal else { return }
+        let delay = max(0, time - now)
+        let timer = Task {
+            try? await Task.sleep(for: .seconds(delay))
+            if !Task.isCancelled { signal.yield(()) }
+        }
+        defer { timer.cancel() }
+        _ = await events.next()
+    }
+
+    private func resetSampleRun() {
+        sampleSignal?.finish()
+        sampleSignal = nil
+        samplePending = nil
+        sampleKeepReply = nil
+        samplePlaybackActive = false
+        sampleStopRequested = false
+        canStopSamples = false
+    }
+
     func disconnect() {
         guard !stopping else { return }
         stopping = true
+        let releaseSampleScreen = samplePlaybackActive
         if let attempt = progress.running { finish(attempt, failure: .disconnected) }
         ticker?.cancel()
         ticker = nil
         canStopContinuous = false
         operation?.cancel()
+        resetSampleRun()
         updateLocation()
         let endingIdentity = identity ?? (openingApp ? request : nil)
         Task { [weak self] in
             guard let self else { return }
             if let identity = endingIdentity {
+                if releaseSampleScreen { try? await sendKeepMessage(false, identity: identity) }
                 try? await sendCommand(ThirdPartyAppCodec.status(identity: identity, connected: false),
                                        kind: .sessionStatus)
             }
@@ -273,6 +443,10 @@ final class ProbeController: ObservableObject {
             ackDelay = nil
             keepDetail = nil
             statistics = ProbeStatistics()
+            currentSample = nil
+            sampleStatistics = ProbeStatistics()
+            sampleAckDelay = nil
+            sampleScreenStatus = nil
             record(.disconnected)
             stopping = false
         }
@@ -354,6 +528,7 @@ final class ProbeController: ObservableObject {
         writingProbe = nil
         writingSingle = false
         openingApp = false
+        resetSampleRun()
         updateLocation()
         queue.disconnected()
         if let transport { Task { await transport.close() } }
@@ -465,6 +640,15 @@ final class ProbeController: ObservableObject {
                 record(.command(.receive, .acknowledgement, bytes: bytes, number: ack))
                 ackDelay = receivedAt - singleSentAt
                 finish(attempt)
+            } else if attempt.stage == .guidanceSamples, reply.t == nil, let pending = samplePending,
+                      ack == UInt32(pending.sequence), queue.acknowledge(pending.sequence, now: receivedAt) {
+                samplePending = nil
+                let elapsed = receivedAt - pending.sentAt
+                sampleStatistics.acknowledge(ack, at: receivedAt)
+                sampleAckDelay = elapsed
+                record(.command(.receive, .acknowledgement, bytes: bytes, number: ack))
+                record(.sample(pending.sample, sequence: pending.sequence, result: .acknowledged(elapsed)))
+                sampleSignal?.yield(())
             } else if attempt.stage == .continuous, reply.t != nil,
                       statistics.acknowledge(ack, at: receivedAt) {
                 record(.command(.receive, .acknowledgement, bytes: bytes, number: ack))
@@ -472,7 +656,13 @@ final class ProbeController: ObservableObject {
             }
         } else if let keep = reply.keep, let ok = reply.ok {
             record(.command(.receive, .keepResult, bytes: bytes))
-            guard let attempt = progress.running, attempt.stage == .keep, keep == requestedKeep else { return }
+            guard let attempt = progress.running, keep == requestedKeep else { return }
+            if attempt.stage == .guidanceSamples {
+                sampleKeepReply = ok
+                sampleSignal?.yield(())
+                return
+            }
+            guard attempt.stage == .keep else { return }
             let action = keep ? "点灯" : "解除"
             let reason = reply.err == "setKeepScreenOn" ? " / API エラー" : ""
             keepDetail = ok ? "\(action) OK" : "\(action) NG\(reason)"
@@ -484,7 +674,14 @@ final class ProbeController: ObservableObject {
         finish(attempt, failure: statistics.acknowledged == 0 ? .noResponse : nil)
     }
 
-    private func updateLocation() { location.setRunning(keepLocationAwake && canStopContinuous) }
+    private func updateLocation() {
+        location.setRunning(keepLocationAwake && (canStopContinuous || samplePlaybackActive))
+    }
+
+    private func sendKeepMessage(_ keep: Bool, identity: ThirdPartyAppIdentity) async throws {
+        let content = try JSONEncoder().encode(KeepMessage(keep: keep))
+        try await sendMessage(content, identity: identity, kind: .keep)
+    }
 
     private func sendMessage(_ content: Data, identity: ThirdPartyAppIdentity,
                              kind: ProbeLog.Command, number: UInt32? = nil) async throws {
