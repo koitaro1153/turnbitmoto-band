@@ -50,6 +50,29 @@ final class BandGuidanceTests: XCTestCase {
         XCTAssertEqual(json["rt"] as? Int, 120)
     }
 
+    func testOptionalNextTurnAndProgressRespectThePayloadBudget() throws {
+        let guidance = BandGuidance(state: .guiding, maneuver: .max, distance: .max,
+                                    road: String(repeating: "道", count: 40),
+                                    remainingTime: .max, remainingDistance: .max,
+                                    nextManeuver: 0, nextDistance: 0, progress: 0)
+        let data = try guidance.encoded(sequence: .max, now: now, timeZone: utc)
+        let json = try decode(data)
+        XCTAssertLessThanOrEqual(data.count, 200)
+        XCTAssertEqual(json["nm"] as? Int, 0)
+        XCTAssertEqual(json["nd"] as? Int, 0)
+        XCTAssertEqual(json["p"] as? Int, 0)
+        let road = try XCTUnwrap(json["r"] as? String)
+        XCTAssertTrue(guidance.road.hasPrefix(road))
+        XCTAssertLessThan(road.count, guidance.road.count)
+
+        let partial = BandGuidance(state: .guiding, maneuver: 5, distance: 0, road: "",
+                                   remainingTime: 0, remainingDistance: 0, nextManeuver: 7, progress: 1001)
+        let partialJSON = try decode(partial.encoded(sequence: 0, now: now, timeZone: utc))
+        XCTAssertNil(partialJSON["nm"])
+        XCTAssertNil(partialJSON["nd"])
+        XCTAssertEqual(partialJSON["p"] as? Int, 1000)
+    }
+
     private func decode(_ data: Data) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }

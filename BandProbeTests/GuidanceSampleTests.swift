@@ -21,11 +21,15 @@ final class GuidanceSampleTests: XCTestCase {
             let data = try example.guidance.encoded(sequence: UInt16(index), now: Date(timeIntervalSince1970: 0))
             let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
             XCTAssertLessThanOrEqual(data.count, 200)
-            XCTAssertEqual(Set(payload.keys), ["v", "seq", "s", "m", "d", "r", "rt", "rd", "eta"])
+            XCTAssertEqual(Set(payload.keys).subtracting(["nm", "nd", "p"]),
+                           ["v", "seq", "s", "m", "d", "r", "rt", "rd", "eta"])
             XCTAssertEqual(payload["v"] as? Int, 1)
             XCTAssertEqual(payload["seq"] as? Int, index)
             XCTAssertEqual(payload["m"] as? Int, Int(example.guidance.maneuver))
             XCTAssertEqual(payload["r"] as? String, example.guidance.road)
+            XCTAssertEqual(payload["nm"] as? Int, example.guidance.nextManeuver.map(Int.init))
+            XCTAssertEqual(payload["nd"] as? Int, example.guidance.nextDistance.map(Int.init))
+            XCTAssertEqual(payload["p"] as? Int, example.guidance.progress.map(Int.init))
         }
         XCTAssertGreaterThan(examples[9].guidance.road.count, 30)
     }
@@ -47,6 +51,13 @@ final class GuidanceSampleTests: XCTestCase {
         XCTAssertEqual(drive[70].distance, 0)
         XCTAssertEqual(drive[71].state, .arrived)
         XCTAssertEqual(drive[71].remainingDistance, 0)
+        XCTAssertEqual(drive[0].nextManeuver, 7)
+        XCTAssertEqual(drive[0].nextDistance, 1550)
+        XCTAssertEqual(drive[3].nextManeuver, 6)
+        XCTAssertEqual(drive[3].nextDistance, 550)
+        XCTAssertNil(drive[29].nextManeuver)
+        XCTAssertEqual(drive[0].progress, 0)
+        XCTAssertEqual(drive[71].progress, 1000)
         for leg in [3...28, 29...43, 49...70] {
             for second in leg.dropFirst() {
                 let change = drive[second - 1].distance - drive[second].distance
@@ -59,6 +70,7 @@ final class GuidanceSampleTests: XCTestCase {
         for (second, frame) in drive.enumerated() {
             XCTAssertEqual(frame.remainingTime, UInt32(71 - second))
             XCTAssertGreaterThanOrEqual(frame.remainingDistance, frame.distance)
+            XCTAssertEqual(frame.progress, UInt16((2050 - frame.remainingDistance) * 1000 / 2050))
             if second > 0 { XCTAssertLessThanOrEqual(frame.remainingDistance, drive[second - 1].remainingDistance) }
             let data = try frame.encoded(sequence: UInt16(second), now: start.addingTimeInterval(Double(second)), timeZone: utc)
             let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
