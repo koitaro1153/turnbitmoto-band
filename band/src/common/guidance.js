@@ -44,8 +44,10 @@ function icon(maneuver, small) {
 }
 
 function distanceParts(meters) {
-  return meters < 1000 ? { value: String(meters), unit: 'm' } :
-    { value: (meters / 1000).toFixed(1), unit: 'km' }
+  // 10km 以上は小数をなくす（走りながら見るのに 0.1km は要らない。欄からはみ出さないように）
+  if (meters < 1000) return { value: String(meters), unit: 'm' }
+  if (meters < 10000) return { value: (meters / 1000).toFixed(1), unit: 'km' }
+  return { value: String(Math.round(meters / 1000)), unit: 'km' }
 }
 
 function distance(meters) {
@@ -57,6 +59,14 @@ function distanceFontSize(value, unit) {
   // Reserve room for the unit and the gap before fitting the digits.
   const digitWidths = value.length * 0.64 - (value.indexOf('.') >= 0 ? 0.32 : 0)
   return Math.min(78, Math.floor((188 - (unit === 'm' ? 38 : 61)) / digitWidths))
+}
+
+// 次の案内の距離（幅 100px の欄、ふだん 30px）。収まらないときだけ小さくする。
+const NEXT_DISTANCE_WIDTH = 98
+function nextDistanceFontSize(text) {
+  let em = 0
+  for (const ch of text) em += ch === '.' ? 0.3 : ch === 'k' ? 0.56 : ch === 'm' ? 0.88 : 0.6
+  return Math.max(16, Math.min(30, Math.floor(NEXT_DISTANCE_WIDTH / em)))
 }
 
 function twoDigits(value) { return ('0' + value).slice(-2) }
@@ -82,5 +92,5 @@ function marqueeOffset(elapsed, textWidth) {
   return Math.floor(Math.max(0, cycle - 1000) * 0.06)
 }
 
-module.exports = { decodeGuidance, arrow, icon, distance, distanceParts, distanceFontSize, clock,
+module.exports = { decodeGuidance, arrow, icon, distance, distanceParts, distanceFontSize, nextDistanceFontSize, clock,
   remainingTime, nextTurn, integer, ROAD_WIDTH, marqueeOffset }

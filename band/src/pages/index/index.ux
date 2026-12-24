@@ -14,7 +14,7 @@
         <text class="guidance-clock">{{time}}</text>
         <image class="arrow {{nextIcon ? 'arrow-raised' : ''}}" if="{{icon}}" src="{{icon}}"></image>
         <image class="next-arrow" if="{{nextIcon}}" src="{{nextIcon}}"></image>
-        <text class="next-distance" if="{{nextIcon}}">{{nextDistance}}</text>
+        <text class="next-distance" if="{{nextIcon}}" style="font-size: {{nextDistanceSize}}px">{{nextDistance}}</text>
         <div class="distance" if="{{state === 'g'}}">
           <text class="distance-value" style="font-size: {{distanceSize}}px">{{headline}}</text>
           <text class="distance-unit">{{unit}}</text>
@@ -51,7 +51,7 @@ const guidance = require('../../common/guidance.js')
 export default {
   private: {
     state: 'i', time: '', icon: '', headline: '', unit: '', distanceSize: 78,
-    nextIcon: '', nextDistance: '', road: '', roadScroll: false, roadOffset: 0, roadRepeat: 0,
+    nextIcon: '', nextDistance: '', nextDistanceSize: 30, road: '', roadScroll: false, roadOffset: 0, roadRepeat: 0,
     remainingTime: '', remainingDistance: '', eta: '', showProgress: false, progressWidth: 0,
     reverse: false, probeVisible: false, probeNumber: '—', probeCount: 0, probeStatus: ''
   },
@@ -221,6 +221,7 @@ export default {
     this.distanceSize = guidance.distanceFontSize(value, unit)
     this.nextIcon = next ? next.icon : ''
     this.nextDistance = next ? next.distance : ''
+    this.nextDistanceSize = guidance.nextDistanceFontSize(this.nextDistance)
     this.road = road
     this.remainingTime = hasSummary ? guidance.remainingTime(frame.rt) : ''
     this.remainingDistance = hasSummary ? guidance.distance(frame.rd).replace('.0km', 'km') : ''

@@ -1,6 +1,6 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { decodeGuidance, arrow, distance, distanceParts, distanceFontSize, clock, remainingTime,
+const { decodeGuidance, arrow, distance, distanceParts, distanceFontSize, nextDistanceFontSize, clock, remainingTime,
   nextTurn, marqueeOffset } = require('../src/common/guidance')
 
 test('accepts each v1 state and preserves zero distances and sequence', () => {
@@ -18,6 +18,12 @@ test('formats distances and the band clock', () => {
   assert.equal(distance(0), '0m')
   assert.equal(distance(999), '999m')
   assert.equal(distance(1200), '1.2km')
+  assert.equal(distance(9949), '9.9km')
+  assert.equal(distance(65500), '66km')  // 10km 以上は整数
+  assert.deepEqual(distanceParts(128300), { value: '128', unit: 'km' })
+  assert.equal(nextDistanceFontSize('500m'), 30)
+  assert.equal(nextDistanceFontSize('66km'), 30)
+  assert.ok(nextDistanceFontSize('1234km') < 30)  // 入らないときだけ小さく
   assert.equal(clock(new Date(2026, 11, 21, 0, 5)), '00:05')
   assert.deepEqual(distanceParts(1200), { value: '1.2', unit: 'km' })
   assert.equal(distanceFontSize('350', 'm'), 78)
