@@ -114,6 +114,7 @@ private struct ProbeView: View {
             }
             .disabled(!probe.canSelectApp)
             button(stage, action: probe.openBandApp)
+            Text("バンドでアプリが開いていなければ、iPhone から起動します。").font(.footnote).foregroundStyle(.secondary)
         case .single: button(stage, action: probe.sendGuidance)
         case .continuous:
             if probe.progress.running?.stage == .continuous {

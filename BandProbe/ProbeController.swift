@@ -41,6 +41,8 @@ final class ProbeController: ObservableObject {
     private var identity: ThirdPartyAppIdentity?
     private var requests: [ProbeApp: ThirdPartyAppIdentity] = [:]
     private var openingApp = false
+    /// 一覧（20/0）の返事を待っている間の起動先
+    private var launchAfterList: ProbeApp?
     private var deadline: Task<Void, Never>?
     private var operation: Task<Void, Never>?
     private var incoming: Task<Void, Never>?
@@ -192,6 +194,26 @@ final class ProbeController: ObservableObject {
         armTimeout(attempt, seconds: 30)
         if let request = requests[targetApp] {
             operation = Task { [weak self] in await self?.accept(request, attempt: attempt) }
+        } else {
+            // バンドでアプリが開いていなければ、iPhone から起動する（20/4）。
+            // 前につないだことがあれば覚えている指紋で、なければ一覧（20/0）から探す。
+            let app = targetApp
+            operation = Task { [weak self] in await self?.launch(app) }
+        }
+    }
+
+    private func launch(_ app: ProbeApp) async {
+        let pinned = app == .turnBitMoto ? credentials?.fingerprint : credentials?.appFingerprints?[app.rawValue]
+        do {
+            if let pinned {
+                try await sendCommand(ThirdPartyAppCodec.launch(
+                    identity: ThirdPartyAppIdentity(packageName: app.rawValue, fingerprint: pinned)), kind: .launch)
+            } else {
+                launchAfterList = app
+                try await sendCommand(ThirdPartyAppCodec.listRequest(), kind: .listRequest)
+            }
+        } catch {
+            // 送れなければ、手で開いたときの 20/6 を待つ（時間切れで失敗になる）
         }
     }
 
@@ -586,6 +608,12 @@ final class ProbeController: ObservableObject {
         case .wearMessage(let origin, let content):
             guard origin == identity, let reply = try? JSONDecoder().decode(Reply.self, from: content) else { return }
             handle(reply, bytes: plain.count)
+        case .appList(let apps):
+            record(.command(.receive, .appList, bytes: plain.count, number: UInt32(apps.count)))
+            guard let app = launchAfterList else { return }
+            launchAfterList = nil
+            guard let found = apps.first(where: { $0.packageName == app.rawValue }) else { return }
+            try await sendCommand(ThirdPartyAppCodec.launch(identity: found), kind: .launch)
         }
     }
 

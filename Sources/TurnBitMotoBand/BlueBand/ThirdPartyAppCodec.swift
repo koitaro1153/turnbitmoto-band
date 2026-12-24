@@ -17,6 +17,8 @@ public struct ThirdPartyAppIdentity: Equatable, Sendable {
 public enum ThirdPartyAppPacket: Equatable, Sendable {
     case statusRequest(ThirdPartyAppIdentity)
     case wearMessage(identity: ThirdPartyAppIdentity, content: Data)
+    /// 20/0 の返事: バンドに入っているアプリ（パッケージ名と指紋）
+    case appList([ThirdPartyAppIdentity])
 }
 
 public enum ThirdPartyAppCodec {
@@ -33,6 +35,15 @@ public enum ThirdPartyAppCodec {
         }
         let fields = try ProtoReader(data: body).allFields()
         switch command.subtype {
+        case 0:
+            // RPK の一覧（Rpk.rpkList = 1 → 繰り返しの rpkInfo = 1: id = 1, sha = 2）
+            guard let rawList = fields.firstBytes(field: 1) else { return .appList([]) }
+            let list = try ProtoReader(data: rawList).allFields()
+            var apps: [ThirdPartyAppIdentity] = []
+            for case let .bytes(number, data) in list where number == 1 {
+                if let app = try? decodeIdentity(data) { apps.append(app) }
+            }
+            return .appList(apps)
         case 6:
             guard let basicInfo = fields.firstBytes(field: 5) else { throw Error.missingField }
             return .statusRequest(try decodeIdentity(basicInfo))
@@ -47,6 +58,22 @@ public enum ThirdPartyAppCodec {
         default:
             throw Error.unexpectedCommand
         }
+    }
+
+    /// 20/0: バンドに入っているアプリの一覧を求める。
+    public static func listRequest() -> BandCommand {
+        BandCommand(type: 20, subtype: 0)
+    }
+
+    /// 20/4: バンドのアプリを起動する（Rpk.rpkLaunch = 6 → app = 1（id・指紋）, wearPackage = 2）。
+    /// 起動すると、バンドのアプリから 20/6（つないでよいかの問い合わせ）が来る。
+    public static func launch(identity: ThirdPartyAppIdentity) -> BandCommand {
+        var launch = ProtoWriter()
+        launch.putBytes(field: 1, value: encodeIdentity(identity))
+        launch.putString(field: 2, value: identity.packageName)
+        var thirdPartyApp = ProtoWriter()
+        thirdPartyApp.putBytes(field: 6, value: launch.data)
+        return BandCommand(type: 20, subtype: 4, bodyField: 22, body: thirdPartyApp.data)
     }
 
     public static func status(identity: ThirdPartyAppIdentity, connected: Bool) -> BandCommand {

@@ -5,6 +5,9 @@ import TurnBitMotoBand
 final class ProbeLog {
     enum Direction: String { case transmit = "TX", receive = "RX" }
     enum Command: String {
+        case listRequest = "20/0"
+        case appList = "20/0 list"
+        case launch = "20/4"
         case sessionRequest = "20/6"
         case sessionStatus = "20/7"
         case guidance = "20/8 guidance"
